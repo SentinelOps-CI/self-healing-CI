@@ -118,6 +118,44 @@ export interface DifferentialFuzzingOptions {
   config: FuzzingConfig;
   cargoFuzzConfig?: CargoFuzzConfig;
   fuzzilliConfig?: FuzzilliConfig;
+  /**
+   * When true, createGitHubIssues will call the GitHub Issues API.
+   * Default: false (feature-flagged off).
+   */
+  submitGitHubIssues?: boolean;
+  /** Personal access token or installation token used by Octokit. */
+  githubToken?: string;
+  /** Optional override for issue assignees (defaults to none). */
+  githubAssignees?: string[];
+  /**
+   * Optional injected runners (for tests). Keys are FuzzingTool values.
+   * When omitted, CargoFuzzRunner / FuzzilliRunner are constructed from config.
+   */
+  runners?: Partial<Record<FuzzingTool, import('./runners/types').FuzzRunner>>;
+  /**
+   * Optional checkout override (for tests). Default uses git clone/checkout via execFile.
+   */
+  checkoutCommit?: (commit: string, targetDir: string) => Promise<void>;
+  /**
+   * Optional Octokit factory (for tests). Default constructs `@octokit/rest` with githubToken.
+   */
+  createOctokit?: (token: string) => {
+    rest: {
+      issues: {
+        create: (params: {
+          owner: string;
+          repo: string;
+          title: string;
+          body?: string;
+          labels?: string[];
+          assignees?: string[];
+          milestone?: number;
+        }) => Promise<{
+          data: { number: number; html_url: string; title: string };
+        }>;
+      };
+    };
+  };
 }
 
 export interface GitHubIssue {
@@ -126,6 +164,12 @@ export interface GitHubIssue {
   labels: string[];
   assignees: string[];
   milestone?: number;
+}
+
+export interface GitHubIssueSubmitResult {
+  number: number;
+  htmlUrl: string;
+  title: string;
 }
 
 export interface FuzzingHarness {
@@ -137,4 +181,4 @@ export interface FuzzingHarness {
   setupCommands: string[];
   teardownCommands: string[];
   customConfig?: Record<string, any>;
-} 
+}
