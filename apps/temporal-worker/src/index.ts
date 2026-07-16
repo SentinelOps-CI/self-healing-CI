@@ -3,8 +3,9 @@
 import { Worker } from '@temporalio/worker';
 import dotenv from 'dotenv';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as activities from './activities/index.js';
+import { startMetricsServer, stopMetricsServer } from './metrics-server.js';
 import { logger } from './utils/logger.js';
 
 // Load environment variables
@@ -33,9 +34,11 @@ async function main(): Promise<void> {
       env: env.NODE_ENV || 'development',
     });
 
-    // Create worker
+    // Create worker (fileURLToPath is required for correct Windows paths)
     const worker = await Worker.create({
-      workflowsPath: new URL('./workflows/index.js', import.meta.url).pathname,
+      workflowsPath: fileURLToPath(
+        new URL('./workflows/index.js', import.meta.url)
+      ),
       activities,
       taskQueue: env.TEMPORAL_TASK_QUEUE || 'self-healing-ci',
       namespace: env.TEMPORAL_NAMESPACE || 'default',
@@ -47,29 +50,45 @@ async function main(): Promise<void> {
     // Setup global error handlers
     setupGlobalErrorHandlers();
 
-    // Start the worker
+    if (env['METRICS_ENABLED'] !== 'false') {
+      startMetricsServer();
+    }
+
+    const shutdown = async (signal: string) => {
+      logger.info(`Received ${signal}, shutting down gracefully...`);
+      try {
+        await stopMetricsServer();
+      } catch (error) {
+        logger.warn('Metrics server shutdown error', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      await worker.shutdown();
+      process.exit(0);
+    };
+
+    process.on('SIGTERM', () => {
+      void shutdown('SIGTERM');
+    });
+    process.on('SIGINT', () => {
+      void shutdown('SIGINT');
+    });
+
+    // Start the worker (blocks until shutdown)
     await worker.run();
 
-    logger.info('Temporal Worker started successfully');
-
-    // Keep the process alive
-    process.on('SIGTERM', async () => {
-      logger.info('Received SIGTERM, shutting down gracefully...');
-      await worker.shutdown();
-      process.exit(0);
-    });
-
-    process.on('SIGINT', async () => {
-      logger.info('Received SIGINT, shutting down gracefully...');
-      await worker.shutdown();
-      process.exit(0);
-    });
+    logger.info('Temporal Worker stopped');
   } catch (error) {
     logger.error('Failed to start Temporal Worker', {
       error: error instanceof Error ? error.message : 'Unknown error',
       stack: error instanceof Error ? error.stack : undefined,
     });
 
+    try {
+      await stopMetricsServer();
+    } catch {
+      // ignore
+    }
     process.exit(1);
   }
 }

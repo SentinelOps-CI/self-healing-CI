@@ -1,6 +1,6 @@
 # GitHub App (`@self-healing-ci/github-app`)
 
-Probot/Fastify application that receives GitHub webhooks, enforces self-healing feature flags and allowlists, and starts **SelfHealingWorkflow** on Temporal when a failed workflow run should trigger healing.
+Probot + **owned Fastify 5** application that receives GitHub webhooks (`createNodeMiddleware` at `/api/github/webhooks`), enforces self-healing feature flags and allowlists, and starts **SelfHealingWorkflow** on Temporal when a failed workflow run should trigger healing.
 
 ## Setup
 

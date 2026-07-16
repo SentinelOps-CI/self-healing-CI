@@ -4,6 +4,14 @@ import {
   createInstallationOctokit,
   parseRepository,
 } from './installation-octokit.js';
+import { gitBlobSha } from './git-blob-sha.js';
+import {
+  assertPathsAllowed,
+  evaluatePathPolicy,
+  loadPathPolicyConfig,
+  resolveDiffFileTarget,
+} from './patch-path-policy.js';
+import { withRepoPatchLock } from './repo-patch-lock.js';
 import { logger } from '../utils/logger.js';
 
 export interface GitHubPatchApplyInput {
@@ -18,8 +26,14 @@ export interface GitHubPatchApplyInput {
 
 export interface GitHubPatchApplyResult {
   success: boolean;
+  /** Healing branch name. */
+  branch?: string;
+  /** Tip SHA after applying the patch (healing head). */
+  headSha?: string;
+  /** @deprecated Prefer headSha — same tip commit. */
   patchSha?: string;
   filesChanged?: string[];
+  skippedUnchanged?: string[];
   prNumber?: number;
   error?: string;
 }
@@ -37,8 +51,18 @@ function decodeContent(data: { content?: string; encoding?: string }): string {
 }
 
 function extractSingleFileDiff(fullDiff: string, filePath: string): string {
-  const needle = `diff --git a/${filePath} b/${filePath}`;
-  const idx = fullDiff.indexOf(needle);
+  const headerRe = new RegExp(
+    `^diff --git (?:a/${escapeRegExp(filePath)} b/\\S+|a/\\S+ b/${escapeRegExp(filePath)})$`,
+    'm'
+  );
+  const match = headerRe.exec(fullDiff);
+  let idx = match?.index ?? -1;
+
+  if (idx < 0) {
+    const simple = `diff --git a/${filePath} b/${filePath}`;
+    idx = fullDiff.indexOf(simple);
+  }
+
   if (idx < 0) {
     return '';
   }
@@ -47,23 +71,74 @@ function extractSingleFileDiff(fullDiff: string, filePath: string): string {
   return next > 0 ? rest.slice(0, next).trim() : rest.trim();
 }
 
-function filePathFromParseDiff(file: { to?: string; from?: string }): string {
-  const p = file.to || file.from || '';
-  return p.replace(/^[ab]\//, '');
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
  * Apply a unified diff on a new branch and ensure an open PR exists.
+ * Fail-closed when any file path violates patch path policy.
+ * Skips Contents writes when the blob SHA is unchanged; serializes via Redis lock.
  */
 export async function applyUnifiedDiffOnGitHub(
   input: GitHubPatchApplyInput
 ): Promise<GitHubPatchApplyResult> {
+  return withRepoPatchLock(input.repository, () =>
+    applyUnifiedDiffOnGitHubUnlocked(input)
+  );
+}
+
+async function applyUnifiedDiffOnGitHubUnlocked(
+  input: GitHubPatchApplyInput
+): Promise<GitHubPatchApplyResult> {
   const { owner, repo } = parseRepository(input.repository);
   const octokit = await createInstallationOctokit(input.installationId);
+  const pathPolicy = loadPathPolicyConfig();
 
   const files = parseDiff(input.unifiedDiff);
   if (files.length === 0) {
     return { success: false, error: 'No parseable files in unified diff' };
+  }
+
+  const targets: Array<{
+    action: 'write' | 'delete';
+    path: string;
+    file: (typeof files)[number];
+  }> = [];
+
+  for (const file of files) {
+    let target: ReturnType<typeof resolveDiffFileTarget>;
+    try {
+      target = resolveDiffFileTarget(file);
+    } catch (error) {
+      return {
+        success: false,
+        error: `Invalid diff path: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (!target) {
+      continue;
+    }
+    targets.push({ ...target, file });
+  }
+
+  if (targets.length === 0) {
+    return {
+      success: false,
+      error: 'No writable file targets in unified diff',
+    };
+  }
+
+  try {
+    assertPathsAllowed(
+      targets.map(t => t.path),
+      pathPolicy
+    );
+  } catch (error) {
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 
   try {
@@ -82,10 +157,46 @@ export async function applyUnifiedDiffOnGitHub(
   }
 
   const changed: string[] = [];
+  const skippedUnchanged: string[] = [];
 
-  for (const file of files) {
-    const path = filePathFromParseDiff(file);
-    if (!path) {
+  for (const target of targets) {
+    const policy = evaluatePathPolicy(target.path, pathPolicy);
+    if (!policy.allowed) {
+      return {
+        success: false,
+        error: `Patch path policy violation for "${target.path}": ${policy.reason}`,
+      };
+    }
+    const path = policy.path;
+
+    if (target.action === 'delete') {
+      let sha: string | undefined;
+      try {
+        const cur = await octokit.rest.repos.getContent({
+          owner,
+          repo,
+          path,
+          ref: input.healingBranch,
+        });
+        if (!Array.isArray(cur.data) && 'sha' in cur.data) {
+          sha = cur.data.sha;
+        }
+      } catch {
+        logger.warn('Delete target missing on branch; skipping', { path });
+        continue;
+      }
+      if (!sha) {
+        continue;
+      }
+      await octokit.rest.repos.deleteFile({
+        owner,
+        repo,
+        path,
+        message: `chore(self-healing): delete ${path}`,
+        branch: input.healingBranch,
+        sha,
+      });
+      changed.push(path);
       continue;
     }
 
@@ -96,6 +207,7 @@ export async function applyUnifiedDiffOnGitHub(
     }
 
     let current = '';
+    let existingBlobSha: string | undefined;
     try {
       const existing = await octokit.rest.repos.getContent({
         owner,
@@ -105,9 +217,13 @@ export async function applyUnifiedDiffOnGitHub(
       });
       if (!Array.isArray(existing.data) && existing.data.type === 'file') {
         current = decodeContent(existing.data);
+        if ('sha' in existing.data && typeof existing.data.sha === 'string') {
+          existingBlobSha = existing.data.sha;
+        }
       }
     } catch {
       current = '';
+      existingBlobSha = undefined;
     }
 
     const nextContent = applyPatch(current, fileDiff);
@@ -118,19 +234,14 @@ export async function applyUnifiedDiffOnGitHub(
       };
     }
 
-    let sha: string | undefined;
-    try {
-      const cur = await octokit.rest.repos.getContent({
-        owner,
-        repo,
+    const nextBlobSha = gitBlobSha(nextContent);
+    if (existingBlobSha && existingBlobSha === nextBlobSha) {
+      logger.info('Skipping no-op Contents write (blob SHA unchanged)', {
         path,
-        ref: input.healingBranch,
+        blobSha: existingBlobSha,
       });
-      if (!Array.isArray(cur.data) && 'sha' in cur.data) {
-        sha = cur.data.sha;
-      }
-    } catch {
-      sha = undefined;
+      skippedUnchanged.push(path);
+      continue;
     }
 
     await octokit.rest.repos.createOrUpdateFileContents({
@@ -140,18 +251,18 @@ export async function applyUnifiedDiffOnGitHub(
       message: `chore(self-healing): update ${path}`,
       content: Buffer.from(nextContent, 'utf8').toString('base64'),
       branch: input.healingBranch,
-      sha,
+      ...(existingBlobSha ? { sha: existingBlobSha } : {}),
     });
 
     changed.push(path);
   }
 
-  const branch = await octokit.rest.repos.getBranch({
+  const branchInfo = await octokit.rest.repos.getBranch({
     owner,
     repo,
     branch: input.healingBranch,
   });
-  const tipSha = branch.data.commit.sha;
+  const tipSha = branchInfo.data.commit.sha;
 
   const prNumber = await ensurePullRequest(octokit, {
     owner,
@@ -164,8 +275,11 @@ export async function applyUnifiedDiffOnGitHub(
 
   return {
     success: true,
+    branch: input.healingBranch,
+    headSha: tipSha,
     patchSha: tipSha,
     filesChanged: changed,
+    skippedUnchanged,
     prNumber,
   };
 }

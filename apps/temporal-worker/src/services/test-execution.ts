@@ -3,12 +3,12 @@ import type {
   TestExecutionRequest,
   TestExecutionResult,
 } from '@self-healing-ci/freestyle';
-import { exec as execCb } from 'node:child_process';
-import { promisify } from 'node:util';
+import {
+  execFileAsync,
+  parseTestCommandArgv,
+} from '@self-healing-ci/exec-safe';
 import { z } from 'zod';
 import { logger } from '../utils/logger.js';
-
-const execAsync = promisify(execCb);
 
 export interface RunTestsParams {
   repository: string;
@@ -25,6 +25,8 @@ export interface RunTestsOutcome {
   duration: number;
 }
 
+const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
 function getExecutionMode(): string {
   return (
     process.env['SELF_HEALING_TEST_EXECUTION_MODE']?.trim().toLowerCase() ||
@@ -38,6 +40,68 @@ const FreestyleHttpResponseSchema = z.object({
   error: z.string().optional(),
   duration: z.number().optional(),
 });
+
+/**
+ * Checkout/sync a workdir to the healing tip before local or Docker tests.
+ * No-op when the directory is not a git repo or sync is disabled.
+ */
+export async function syncWorkdirToHealingTip(
+  workdir: string,
+  headSha: string,
+  branch: string
+): Promise<void> {
+  if (process.env['SELF_HEALING_SKIP_GIT_SYNC'] === 'true') {
+    return;
+  }
+  if (!COMMIT_SHA_RE.test(headSha)) {
+    throw new Error(`Invalid healing headSha for git sync: ${headSha}`);
+  }
+
+  try {
+    await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], {
+      cwd: workdir,
+      timeout: 15_000,
+    });
+  } catch {
+    logger.warn('Test workdir is not a git repository; skipping SHA sync', {
+      workdir,
+      headSha,
+    });
+    return;
+  }
+
+  try {
+    await execFileAsync('git', ['fetch', '--', 'origin', headSha], {
+      cwd: workdir,
+      timeout: 120_000,
+    });
+  } catch {
+    // Fetch may fail for local-only SHAs; try checkout anyway.
+    logger.warn('git fetch of healing SHA failed; attempting checkout', {
+      workdir,
+      headSha,
+    });
+  }
+
+  try {
+    await execFileAsync('git', ['checkout', '--detach', headSha], {
+      cwd: workdir,
+      timeout: 60_000,
+    });
+  } catch (e) {
+    throw new Error(
+      `Failed to checkout healing SHA ${headSha}: ${
+        e instanceof Error ? e.message : String(e)
+      }`
+    );
+  }
+
+  logger.info('Synced test workdir to healing tip', {
+    workdir,
+    headSha,
+    branch,
+  });
+}
 
 async function runViaFreestyleHttp(
   params: RunTestsParams,
@@ -129,7 +193,10 @@ function buildFreestyleDockerRequest(
     containerConfig: {
       image: process.env['FREESTYLE_DOCKER_IMAGE']?.trim() || 'node',
       tag: process.env['FREESTYLE_DOCKER_TAG']?.trim() || '20-bookworm',
-      environment: {},
+      environment: {
+        GITHUB_SHA: params.headSha,
+        GITHUB_REF: `refs/heads/${params.branch}`,
+      },
       volumes: [
         {
           host: hostWorkspace,
@@ -169,6 +236,7 @@ async function runViaFreestyleDocker(
 ): Promise<RunTestsOutcome> {
   const started = Date.now();
   try {
+    await syncWorkdirToHealingTip(hostWorkspace, params.headSha, params.branch);
     const { FreestyleClient } = await import('@self-healing-ci/freestyle');
     const socket =
       process.env['FREESTYLE_DOCKER_SOCKET']?.trim() ||
@@ -196,7 +264,43 @@ async function runViaLocalShell(
 ): Promise<RunTestsOutcome> {
   const started = Date.now();
   try {
-    const { stdout, stderr } = await execAsync(params.testCommand, {
+    await syncWorkdirToHealingTip(workdir, params.headSha, params.branch);
+  } catch (e) {
+    return {
+      success: false,
+      error:
+        e instanceof Error
+          ? e.message
+          : 'Failed to sync workdir to healing SHA',
+      duration: Date.now() - started,
+    };
+  }
+
+  let argv: string[];
+  try {
+    // Prefer SELF_HEALING_TEST_COMMAND when set; otherwise use activity param.
+    const raw =
+      process.env['SELF_HEALING_TEST_COMMAND']?.trim() || params.testCommand;
+    argv = parseTestCommandArgv(raw);
+  } catch (e) {
+    return {
+      success: false,
+      error: e instanceof Error ? e.message : 'Invalid test command',
+      duration: Date.now() - started,
+    };
+  }
+
+  const [file, ...args] = argv;
+  if (!file) {
+    return {
+      success: false,
+      error: 'Test command produced an empty argv',
+      duration: Date.now() - started,
+    };
+  }
+
+  try {
+    const { stdout, stderr } = await execFileAsync(file, args, {
       cwd: workdir,
       timeout: params.timeoutMs,
       env: {
@@ -206,7 +310,6 @@ async function runViaLocalShell(
         GITHUB_SHA: params.headSha,
         GITHUB_REF: `refs/heads/${params.branch}`,
       },
-      windowsHide: true,
     });
     const combined = [stdout, stderr].filter(Boolean).join('\n');
     return {
@@ -218,7 +321,7 @@ async function runViaLocalShell(
     const err = e as NodeJS.ErrnoException & {
       stdout?: string;
       stderr?: string;
-      code?: number;
+      code?: number | string;
     };
     const combined = [err.stdout, err.stderr].filter(Boolean).join('\n');
     const nonZero = typeof err.code === 'number' && err.code !== 0;
@@ -238,6 +341,7 @@ async function runViaLocalShell(
  * Run tests: remote HTTP (`/v1/test-runs`), Freestyle Docker (`@self-healing-ci/freestyle`), or local shell.
  *
  * Modes: `disabled` | `http` | `docker` | `local` | `auto` (HTTP if configured, else Docker when `FREESTYLE_USE_DOCKER=true`, else local shell if `SELF_HEALING_TEST_WORKDIR` is set).
+ * Docker/local modes sync the workdir to `headSha` before running.
  */
 export async function executeTests(
   params: RunTestsParams

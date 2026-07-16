@@ -1,85 +1,123 @@
 import chalk from 'chalk';
-import { exec } from 'child_process';
 import { glob } from 'glob';
 import ora from 'ora';
-import { promisify } from 'util';
-import { ClippyAnalyzer } from './analyzers/clippy-analyzer';
-import { ESLintAnalyzer } from './analyzers/eslint-analyzer';
-import { RuffAnalyzer } from './analyzers/ruff-analyzer';
-import { SemgrepAnalyzer } from './analyzers/semgrep-analyzer';
 import {
-    AnalysisIssue,
-    AnalysisResult,
-    Severity,
-    StaticAnalysisOptions,
-    ToolResult,
-    ToolType
-} from './types';
-
-const execAsync = promisify(exec);
+  ClippyAnalyzer,
+  ESLintAnalyzer,
+  RuffAnalyzer,
+  SemgrepAnalyzer,
+  type Analyzer,
+  type AnalyzerContext,
+  type ExecFileFn,
+} from './analyzers/index.js';
+import {
+  AnalysisIssue,
+  AnalysisResult,
+  Severity,
+  StaticAnalysisOptions,
+  ToolResult,
+  ToolType,
+} from './types.js';
 
 export class StaticAnalysisService {
-  private options: StaticAnalysisOptions;
-  private analyzers: Map<ToolType, any> = new Map();
+  private readonly options: StaticAnalysisOptions;
+  private readonly workingDirectory: string;
+  private readonly analyzers = new Map<ToolType, Analyzer>();
+  private readonly execFile?: ExecFileFn;
 
-  constructor(options: StaticAnalysisOptions) {
+  constructor(
+    options: StaticAnalysisOptions,
+    deps: { execFile?: ExecFileFn } = {}
+  ) {
     this.options = options;
+    this.workingDirectory = options.workingDirectory ?? process.cwd();
+    this.execFile = deps.execFile;
     this.initializeAnalyzers();
   }
 
-  /**
-   * Initializes all enabled analyzers
-   */
   private initializeAnalyzers(): void {
-    const { config, eslintConfig, clippyConfig, ruffConfig, semgrepConfig } = this.options;
+    const { config, eslintConfig, clippyConfig, ruffConfig, semgrepConfig } =
+      this.options;
 
     if (config.enabledTools.includes(ToolType.ESLINT)) {
-      this.analyzers.set(ToolType.ESLINT, new ESLintAnalyzer(eslintConfig));
+      this.analyzers.set(
+        ToolType.ESLINT,
+        new ESLintAnalyzer(eslintConfig ?? {}, this.execFile)
+      );
     }
 
     if (config.enabledTools.includes(ToolType.RUST_CLIPPY)) {
-      this.analyzers.set(ToolType.RUST_CLIPPY, new ClippyAnalyzer(clippyConfig));
+      this.analyzers.set(
+        ToolType.RUST_CLIPPY,
+        new ClippyAnalyzer(
+          clippyConfig ?? { deny: [], warn: [], allow: [], forbid: [] },
+          this.execFile
+        )
+      );
     }
 
     if (config.enabledTools.includes(ToolType.RUFF)) {
-      this.analyzers.set(ToolType.RUFF, new RuffAnalyzer(ruffConfig));
+      this.analyzers.set(
+        ToolType.RUFF,
+        new RuffAnalyzer(
+          ruffConfig ?? {
+            select: [],
+            ignore: [],
+            lineLength: 88,
+            targetVersion: 'py311',
+          },
+          this.execFile
+        )
+      );
     }
 
     if (config.enabledTools.includes(ToolType.SEMGREP)) {
-      this.analyzers.set(ToolType.SEMGREP, new SemgrepAnalyzer(semgrepConfig));
+      this.analyzers.set(
+        ToolType.SEMGREP,
+        new SemgrepAnalyzer(
+          semgrepConfig ?? {
+            rules: ['auto'],
+            severity: [],
+            categories: [],
+            excludePatterns: [],
+          },
+          this.execFile
+        )
+      );
     }
   }
 
   /**
-   * Runs static analysis on the codebase
+   * Runs static analysis on the codebase and applies severity policy.
    */
   async analyze(): Promise<AnalysisResult> {
     const startTime = Date.now();
     const spinner = ora('Running static analysis...').start();
 
     try {
-      // Get files to analyze
       const files = await this.getFilesToAnalyze();
       spinner.text = `Analyzing ${files.length} files with ${this.options.config.enabledTools.length} tools...`;
 
-      // Run all enabled analyzers in parallel
       const toolResults = await Promise.allSettled(
-        this.options.config.enabledTools.map(tool => this.runAnalyzer(tool, files))
+        this.options.config.enabledTools.map(tool =>
+          this.runAnalyzer(tool, files)
+        )
       );
 
-      // Process results
       const results: ToolResult[] = [];
       const allIssues: AnalysisIssue[] = [];
 
       for (let i = 0; i < toolResults.length; i++) {
         const result = toolResults[i];
-        const tool = this.options.config.enabledTools[i];
+        const tool = this.options.config.enabledTools[i]!;
 
-        if (result.status === 'fulfilled') {
+        if (result?.status === 'fulfilled') {
           results.push(result.value);
           allIssues.push(...result.value.issues);
         } else {
-          console.error(`Failed to run ${tool}:`, result.reason);
+          const reason =
+            result?.status === 'rejected' ? String(result.reason) : 'unknown';
+          console.error(`Failed to run ${tool}:`, reason);
           results.push({
             tool,
             success: false,
@@ -87,21 +125,20 @@ export class StaticAnalysisService {
             issues: [],
             summary: {
               total: 0,
-              bySeverity: {} as Record<Severity, number>,
+              bySeverity: emptySeverityRecord(),
               byCategory: {},
             },
           });
         }
       }
 
-      // Generate summary
-      const summary = this.generateSummary(results, allIssues);
-
-      // Determine blocking issues
-      const blockingIssues = this.getBlockingIssues(allIssues);
-
-      // Generate recommendations
-      const recommendations = this.generateRecommendations(allIssues, summary);
+      const cappedIssues = allIssues.slice(0, this.options.config.maxIssues);
+      const summary = this.generateSummary(results, cappedIssues);
+      const blockingIssues = this.getBlockingIssues(cappedIssues);
+      const recommendations = this.generateRecommendations(
+        cappedIssues,
+        summary
+      );
 
       const duration = Date.now() - startTime;
       const success = blockingIssues.length === 0;
@@ -123,69 +160,62 @@ export class StaticAnalysisService {
           config: this.options.config,
         },
       };
-
     } catch (error) {
       spinner.fail('Static analysis failed');
       throw error;
     }
   }
 
-  /**
-   * Gets files to analyze based on include/exclude patterns
-   */
   private async getFilesToAnalyze(): Promise<string[]> {
     const { includePatterns, excludePatterns } = this.options.config;
-
-    const patterns = includePatterns.length > 0 ? includePatterns : ['**/*'];
+    const patterns =
+      includePatterns.length > 0 ? includePatterns : (['**/*'] as string[]);
     const files: string[] = [];
 
     for (const pattern of patterns) {
       const matches = await glob(pattern, {
+        cwd: this.workingDirectory,
         ignore: excludePatterns,
         nodir: true,
         absolute: true,
+        windowsPathsNoEscape: true,
       });
       files.push(...matches);
     }
 
-    return [...new Set(files)]; // Remove duplicates
+    return [...new Set(files)];
   }
 
-  /**
-   * Runs a specific analyzer
-   */
-  private async runAnalyzer(tool: ToolType, files: string[]): Promise<ToolResult> {
+  private async runAnalyzer(
+    tool: ToolType,
+    files: string[]
+  ): Promise<ToolResult> {
     const analyzer = this.analyzers.get(tool);
     if (!analyzer) {
       throw new Error(`Analyzer not found for tool: ${tool}`);
     }
 
-    const startTime = Date.now();
-    const issues = await analyzer.analyze(files);
-    const duration = Date.now() - startTime;
+    const context: AnalyzerContext = {
+      workingDirectory: this.workingDirectory,
+      files,
+      timeoutMs: this.options.config.timeoutMs,
+    };
 
-    const summary = this.generateToolSummary(issues);
+    const startTime = Date.now();
+    const issues = await analyzer.analyze(context);
+    const duration = Date.now() - startTime;
 
     return {
       tool,
       success: true,
       duration,
       issues,
-      summary,
+      summary: this.generateToolSummary(issues),
     };
   }
 
-  /**
-   * Generates summary for a tool
-   */
   private generateToolSummary(issues: AnalysisIssue[]): ToolResult['summary'] {
-    const bySeverity: Record<Severity, number> = {
-      [Severity.LOW]: 0,
-      [Severity.MEDIUM]: 0,
-      [Severity.HIGH]: 0,
-      [Severity.CRITICAL]: 0,
-    };
-
+    const bySeverity = emptySeverityRecord();
     const byCategory: Record<string, number> = {};
 
     for (const issue of issues) {
@@ -200,18 +230,12 @@ export class StaticAnalysisService {
     };
   }
 
-  /**
-   * Generates overall summary
-   */
-  private generateSummary(results: ToolResult[], allIssues: AnalysisIssue[]): AnalysisResult['summary'] {
-    const bySeverity: Record<Severity, number> = {
-      [Severity.LOW]: 0,
-      [Severity.MEDIUM]: 0,
-      [Severity.HIGH]: 0,
-      [Severity.CRITICAL]: 0,
-    };
-
-    const byTool: Record<ToolType, number> = {} as Record<ToolType, number>;
+  private generateSummary(
+    _results: ToolResult[],
+    allIssues: AnalysisIssue[]
+  ): AnalysisResult['summary'] {
+    const bySeverity = emptySeverityRecord();
+    const byTool = {} as Record<ToolType, number>;
     const byCategory: Record<string, number> = {};
 
     for (const issue of allIssues) {
@@ -229,139 +253,161 @@ export class StaticAnalysisService {
   }
 
   /**
-   * Gets blocking issues based on severity threshold
+   * Issues at or above the configured severity threshold block merge.
+   * Order: critical > high > medium > low.
    */
   private getBlockingIssues(issues: AnalysisIssue[]): AnalysisIssue[] {
-    const severityOrder = [Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW];
-    const thresholdIndex = severityOrder.indexOf(this.options.config.severityThreshold);
+    const severityOrder = [
+      Severity.CRITICAL,
+      Severity.HIGH,
+      Severity.MEDIUM,
+      Severity.LOW,
+    ];
+    const thresholdIndex = severityOrder.indexOf(
+      this.options.config.severityThreshold
+    );
 
     return issues.filter(issue => {
       const issueIndex = severityOrder.indexOf(issue.severity);
-      return issueIndex <= thresholdIndex;
+      return issueIndex !== -1 && issueIndex <= thresholdIndex;
     });
   }
 
-  /**
-   * Generates recommendations based on analysis results
-   */
-  private generateRecommendations(issues: AnalysisIssue[], summary: AnalysisResult['summary']): string[] {
+  private generateRecommendations(
+    issues: AnalysisIssue[],
+    summary: AnalysisResult['summary']
+  ): string[] {
     const recommendations: string[] = [];
 
-    // High severity issues
     if (summary.bySeverity[Severity.CRITICAL] > 0) {
-      recommendations.push('🔴 Critical issues found - immediate attention required');
+      recommendations.push(
+        'Critical issues found — immediate attention required'
+      );
     }
 
     if (summary.bySeverity[Severity.HIGH] > 0) {
-      recommendations.push('🟠 High severity issues found - should be addressed soon');
+      recommendations.push(
+        'High severity issues found — should be addressed soon'
+      );
     }
 
-    // Most common categories
     const topCategories = Object.entries(summary.byCategory)
       .sort(([, a], [, b]) => b - a)
       .slice(0, 3);
 
     if (topCategories.length > 0) {
-      recommendations.push(`📊 Top issue categories: ${topCategories.map(([cat, count]) => `${cat} (${count})`).join(', ')}`);
+      recommendations.push(
+        `Top issue categories: ${topCategories
+          .map(([cat, count]) => `${cat} (${count})`)
+          .join(', ')}`
+      );
     }
 
-    // Tool-specific recommendations
-    const toolIssues = Object.entries(summary.byTool);
-    const problematicTools = toolIssues.filter(([, count]) => count > 0);
+    const problematicTools = Object.entries(summary.byTool).filter(
+      ([, count]) => count > 0
+    );
 
     if (problematicTools.length > 0) {
-      recommendations.push(`🔧 Tools with issues: ${problematicTools.map(([tool, count]) => `${tool} (${count})`).join(', ')}`);
+      recommendations.push(
+        `Tools with issues: ${problematicTools
+          .map(([tool, count]) => `${tool} (${count})`)
+          .join(', ')}`
+      );
     }
 
-    // Performance recommendations
-    if (summary.totalIssues > this.options.config.maxIssues) {
-      recommendations.push(`⚠️ Total issues (${summary.totalIssues}) exceed threshold (${this.options.config.maxIssues})`);
+    if (summary.totalIssues >= this.options.config.maxIssues) {
+      recommendations.push(
+        `Total issues (${summary.totalIssues}) reached the configured maxIssues cap (${this.options.config.maxIssues})`
+      );
     }
 
-    // Security recommendations
-    const securityIssues = issues.filter(issue => 
-      issue.category.toLowerCase().includes('security') || 
-      issue.rule.toLowerCase().includes('security')
+    const securityIssues = issues.filter(
+      issue =>
+        issue.category.toLowerCase().includes('security') ||
+        issue.rule.toLowerCase().includes('security')
     );
 
     if (securityIssues.length > 0) {
-      recommendations.push(`🔒 ${securityIssues.length} security-related issues found`);
+      recommendations.push(
+        `${securityIssues.length} security-related issues found`
+      );
     }
 
     return recommendations;
   }
 
-  /**
-   * Formats analysis results for console output
-   */
   formatResults(result: AnalysisResult): string {
     const output: string[] = [];
 
-    // Header
-    output.push(chalk.bold.blue('\n🔍 Static Analysis Results'));
+    output.push(chalk.bold.blue('\nStatic Analysis Results'));
     output.push(chalk.gray(`Repository: ${result.metadata.repository}`));
     output.push(chalk.gray(`Branch: ${result.metadata.branch}`));
     output.push(chalk.gray(`Commit: ${result.metadata.commit}`));
     output.push(chalk.gray(`Duration: ${result.duration}ms`));
     output.push('');
 
-    // Summary
-    output.push(chalk.bold('📊 Summary:'));
+    output.push(chalk.bold('Summary:'));
     output.push(`  Total Issues: ${result.summary.totalIssues}`);
-    output.push(`  Critical: ${chalk.red(result.summary.bySeverity[Severity.CRITICAL])}`);
-    output.push(`  High: ${chalk.yellow(result.summary.bySeverity[Severity.HIGH])}`);
-    output.push(`  Medium: ${chalk.blue(result.summary.bySeverity[Severity.MEDIUM])}`);
-    output.push(`  Low: ${chalk.gray(result.summary.bySeverity[Severity.LOW])}`);
+    output.push(
+      `  Critical: ${chalk.red(result.summary.bySeverity[Severity.CRITICAL])}`
+    );
+    output.push(
+      `  High: ${chalk.yellow(result.summary.bySeverity[Severity.HIGH])}`
+    );
+    output.push(
+      `  Medium: ${chalk.blue(result.summary.bySeverity[Severity.MEDIUM])}`
+    );
+    output.push(
+      `  Low: ${chalk.gray(result.summary.bySeverity[Severity.LOW])}`
+    );
     output.push('');
 
-    // Tool results
-    output.push(chalk.bold('🛠️ Tool Results:'));
+    output.push(chalk.bold('Tool Results:'));
     for (const toolResult of result.tools) {
-      const status = toolResult.success ? chalk.green('✓') : chalk.red('✗');
-      const issues = toolResult.summary.total;
-      const duration = toolResult.duration;
-      
-      output.push(`  ${status} ${toolResult.tool}: ${issues} issues (${duration}ms)`);
+      const status = toolResult.success ? chalk.green('ok') : chalk.red('fail');
+      output.push(
+        `  [${status}] ${toolResult.tool}: ${toolResult.summary.total} issues (${toolResult.duration}ms)`
+      );
     }
     output.push('');
 
-    // Blocking issues
     if (result.blockingIssues.length > 0) {
-      output.push(chalk.bold.red('🚫 Blocking Issues:'));
-      for (const issue of result.blockingIssues.slice(0, 10)) { // Show first 10
+      output.push(chalk.bold.red('Blocking Issues:'));
+      for (const issue of result.blockingIssues.slice(0, 10)) {
         const severityColor = this.getSeverityColor(issue.severity);
-        output.push(`  ${severityColor(issue.severity.toUpperCase())} ${issue.file}:${issue.line}:${issue.column}`);
+        output.push(
+          `  ${severityColor(issue.severity.toUpperCase())} ${issue.file}:${issue.line}:${issue.column}`
+        );
         output.push(`    ${issue.message}`);
         if (issue.suggestedFix) {
-          output.push(`    💡 Suggested fix: ${issue.suggestedFix}`);
+          output.push(`    Suggested fix: ${issue.suggestedFix}`);
         }
         output.push('');
       }
-      
+
       if (result.blockingIssues.length > 10) {
-        output.push(chalk.gray(`    ... and ${result.blockingIssues.length - 10} more`));
+        output.push(
+          chalk.gray(`    ... and ${result.blockingIssues.length - 10} more`)
+        );
       }
     }
 
-    // Recommendations
     if (result.recommendations.length > 0) {
-      output.push(chalk.bold.yellow('💡 Recommendations:'));
+      output.push(chalk.bold.yellow('Recommendations:'));
       for (const recommendation of result.recommendations) {
-        output.push(`  • ${recommendation}`);
+        output.push(`  - ${recommendation}`);
       }
       output.push('');
     }
 
-    // Final status
-    const status = result.success ? chalk.green('✅ Analysis passed') : chalk.red('❌ Analysis failed');
+    const status = result.success
+      ? chalk.green('Analysis passed')
+      : chalk.red('Analysis failed');
     output.push(status);
 
     return output.join('\n');
   }
 
-  /**
-   * Gets color for severity level
-   */
   private getSeverityColor(severity: Severity): (text: string) => string {
     switch (severity) {
       case Severity.CRITICAL:
@@ -377,16 +423,10 @@ export class StaticAnalysisService {
     }
   }
 
-  /**
-   * Checks if analysis should block merge
-   */
   shouldBlockMerge(result: AnalysisResult): boolean {
     return result.blockingIssues.length > 0;
   }
 
-  /**
-   * Gets blocking reason for merge
-   */
   getBlockingReason(result: AnalysisResult): string {
     if (!this.shouldBlockMerge(result)) {
       return '';
@@ -401,15 +441,22 @@ export class StaticAnalysisService {
     if (criticalCount > 0) {
       reasons.push(`${criticalCount} critical issues`);
     }
-
     if (highCount > 0) {
       reasons.push(`${highCount} high severity issues`);
     }
-
     if (mediumCount > 0) {
       reasons.push(`${mediumCount} medium severity issues`);
     }
 
     return `Static analysis failed: ${reasons.join(', ')}`;
   }
-} 
+}
+
+function emptySeverityRecord(): Record<Severity, number> {
+  return {
+    [Severity.LOW]: 0,
+    [Severity.MEDIUM]: 0,
+    [Severity.HIGH]: 0,
+    [Severity.CRITICAL]: 0,
+  };
+}

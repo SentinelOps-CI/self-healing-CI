@@ -36,7 +36,7 @@ describe('cloud-events', () => {
     expect(env['data']).toEqual({ ok: true });
   });
 
-  it('sendCloudEvent succeeds without ingest URL', async () => {
+  it('sendCloudEvent succeeds without ingest URL as logged-only', async () => {
     const r = await sendCloudEvent({
       type: 't',
       source: 's',
@@ -44,6 +44,7 @@ describe('cloud-events', () => {
       data: {},
     });
     expect(r.success).toBe(true);
+    expect(r.deliveryMode).toBe('logged-only');
     expect(r.eventId).toMatch(/^evt_/);
   });
 
@@ -64,6 +65,7 @@ describe('cloud-events', () => {
     });
 
     expect(r.success).toBe(true);
+    expect(r.deliveryMode).toBe('delivered');
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as [
       string,
@@ -76,7 +78,7 @@ describe('cloud-events', () => {
     expect(body.data).toEqual({ x: 1 });
   });
 
-  it('sendCloudEvent returns failure on non-OK HTTP', async () => {
+  it('sendCloudEvent returns failure on non-OK HTTP and marks drop', async () => {
     process.env['CLOUDEVENTS_INGEST_URL'] = 'https://example.com/ingest';
     globalThis.fetch = jest.fn().mockResolvedValue({
       ok: false,
@@ -91,6 +93,7 @@ describe('cloud-events', () => {
       data: {},
     });
     expect(r.success).toBe(false);
+    expect(r.deliveryMode).toBe('logged-only');
     expect(r.error).toBe('HTTP 502');
   });
 });

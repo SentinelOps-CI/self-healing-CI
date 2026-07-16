@@ -104,9 +104,45 @@ export interface StaticAnalysisOptions {
   repository: string;
   branch: string;
   commit: string;
+  /** Directory to scan; defaults to process.cwd(). */
+  workingDirectory?: string;
   config: AnalysisConfig;
   eslintConfig?: ESLintConfig;
   clippyConfig?: ClippyConfig;
   ruffConfig?: RuffConfig;
   semgrepConfig?: SemgrepConfig;
-} 
+}
+
+/** Default analysis config used when callers omit fields. */
+export function createDefaultAnalysisConfig(
+  overrides: Partial<AnalysisConfig> = {}
+): AnalysisConfig {
+  return {
+    enabledTools: [
+      ToolType.ESLINT,
+      ToolType.RUST_CLIPPY,
+      ToolType.RUFF,
+      ToolType.SEMGREP,
+    ],
+    severityThreshold: Severity.HIGH,
+    maxIssues: 500,
+    timeoutMs: 120_000,
+    includePatterns: ['**/*'],
+    excludePatterns: [
+      '**/node_modules/**',
+      '**/dist/**',
+      '**/build/**',
+      '**/.git/**',
+      '**/target/**',
+      '**/.venv/**',
+      '**/vendor/**',
+    ],
+    customRules: {
+      [ToolType.ESLINT]: [],
+      [ToolType.RUST_CLIPPY]: [],
+      [ToolType.RUFF]: [],
+      [ToolType.SEMGREP]: [],
+    },
+    ...overrides,
+  };
+}

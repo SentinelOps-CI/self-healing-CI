@@ -20,6 +20,8 @@ export const PatchRequestSchema = z.object({
   ]),
   installationId: z.number(),
   maxRetries: z.number().default(2),
+  /** Optional healing branch name for Morph backends that create a tip branch. */
+  healingBranch: z.string().optional(),
 });
 
 export type PatchRequest = z.infer<typeof PatchRequestSchema>;
@@ -30,6 +32,9 @@ export type PatchRequest = z.infer<typeof PatchRequestSchema>;
 export const PatchResultSchema = z.object({
   success: z.boolean(),
   patchSha: z.string().optional(),
+  /** Healing tip SHA when provided by Morph (Phase 1 worker contract). */
+  headSha: z.string().optional(),
+  branch: z.string().optional(),
   filesChanged: z.array(z.string()).default([]),
   compilationErrors: z.array(z.string()).default([]),
   validationErrors: z.array(z.string()).default([]),

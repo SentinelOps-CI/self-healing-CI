@@ -23,10 +23,13 @@
     "prepare": "husky install",
     "semantic-release": "semantic-release",
     "validate": "pnpm lint && pnpm type-check && pnpm test",
-    "ci": "pnpm install --frozen-lockfile && pnpm --filter @self-healing-ci/claude run build && pnpm --filter @self-healing-ci/freestyle run build && pnpm --filter @self-healing-ci/lean run build && pnpm --filter @self-healing-ci/temporal-worker exec tsc --noEmit && pnpm --filter @self-healing-ci/github-app exec tsc --noEmit && pnpm --filter @self-healing-ci/temporal-worker run lint && pnpm --filter @self-healing-ci/github-app run lint && pnpm --filter @self-healing-ci/temporal-worker test && pnpm --filter @self-healing-ci/github-app test",
+    "ci": "pnpm install --frozen-lockfile && pnpm --filter @self-healing-ci/exec-safe run build && pnpm --filter @self-healing-ci/claude run build && pnpm --filter @self-healing-ci/freestyle run build && pnpm --filter @self-healing-ci/lean run build && pnpm --filter @self-healing-ci/morph run build && pnpm --filter @self-healing-ci/static-analysis run build && pnpm --filter @self-healing-ci/fuzzing run build && pnpm --filter @self-healing-ci/attestation run build && pnpm --filter @self-healing-ci/temporal-worker exec tsc --noEmit && pnpm --filter @self-healing-ci/github-app exec tsc --noEmit && pnpm --filter @self-healing-ci/temporal-worker run lint && pnpm --filter @self-healing-ci/github-app run lint && pnpm --filter @self-healing-ci/exec-safe test && pnpm --filter @self-healing-ci/claude test && pnpm --filter @self-healing-ci/freestyle test && pnpm --filter @self-healing-ci/lean test && pnpm --filter @self-healing-ci/morph test && pnpm --filter @self-healing-ci/static-analysis test && pnpm --filter @self-healing-ci/fuzzing test && pnpm --filter @self-healing-ci/attestation test && pnpm --filter @self-healing-ci/temporal-worker test && pnpm --filter @self-healing-ci/github-app test && node scripts/soak-harness.js && node scripts/soak-worker-restart.js && node scripts/cost-harness.js && node scripts/pnpm-audit-gate.js",
+    "test:harness": "node scripts/soak-harness.js && node scripts/soak-worker-restart.js && node scripts/cost-harness.js",
+    "test:soak": "node scripts/soak-harness.js && node scripts/soak-worker-restart.js",
+    "test:cost": "node scripts/cost-harness.js",
     "security:audit": "node scripts/security-audit.js",
     "security:scan": "pnpm run -r security:scan",
-    "security:check": "pnpm security:audit && pnpm audit",
+    "security:check": "pnpm security:audit && node scripts/pnpm-audit-gate.js",
     "proofs:validate": "pnpm run -r proofs:validate",
     "monitoring:start": "pnpm run -r monitoring:start",
     "docs:build": "pnpm run -r docs:build"
@@ -55,6 +58,22 @@
     "*.{json,md,yml,yaml}": [
       "npx prettier --write"
     ]
+  },
+  "pnpm": {
+    "overrides": {
+      "axios": "^1.13.2",
+      "form-data": "^4.0.4",
+      "flatted": "^3.3.3",
+      "jws": "^4.0.1",
+      "minimatch": "^9.0.5",
+      "picomatch": "^4.0.2",
+      "serialize-javascript": "^6.0.2",
+      "fast-uri": "^3.1.2",
+      "@grpc/grpc-js": "^1.14.4",
+      "protobufjs": "^7.6.4",
+      "chalk@4>ansi-styles": "4.3.0",
+      "ansi-styles@4": "4.3.0"
+    }
   },
   "workspaces": [
     "apps/*",

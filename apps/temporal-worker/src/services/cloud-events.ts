@@ -1,4 +1,11 @@
 import { logger } from '../utils/logger.js';
+import {
+  recordCloudEventDelivered,
+  recordCloudEventDrop,
+  recordCloudEventLoggedOnly,
+} from './metrics.js';
+
+export type CloudEventDeliveryMode = 'delivered' | 'logged-only';
 
 export interface SendCloudEventInput {
   type: string;
@@ -10,6 +17,8 @@ export interface SendCloudEventInput {
 export interface SendCloudEventResult {
   eventId: string;
   success: boolean;
+  /** `delivered` when POSTed to ingest URL; `logged-only` when no ingest URL. */
+  deliveryMode: CloudEventDeliveryMode;
   error?: string;
 }
 
@@ -34,6 +43,7 @@ export function buildCloudEventEnvelope(
 
 /**
  * Emit a CloudEvent: always logs; optionally POSTs to `CLOUDEVENTS_INGEST_URL` when set.
+ * Distinguishes delivered vs logged-only; increments drop metric on ingest failure.
  */
 export async function sendCloudEvent(
   input: SendCloudEventInput
@@ -72,13 +82,21 @@ export async function sendCloudEvent(
           body: text.slice(0, 500),
           duration: Date.now() - startTime,
         });
-        return { eventId, success: false, error: `HTTP ${res.status}` };
+        recordCloudEventDrop(input.type, `http_${res.status}`);
+        return {
+          eventId,
+          success: false,
+          deliveryMode: 'logged-only',
+          error: `HTTP ${res.status}`,
+        };
       }
       logger.info('CloudEvent delivered', {
         eventId,
+        deliveryMode: 'delivered',
         duration: Date.now() - startTime,
       });
-      return { eventId, success: true };
+      recordCloudEventDelivered(input.type);
+      return { eventId, success: true, deliveryMode: 'delivered' };
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error';
       logger.error('CloudEvent ingest failed', {
@@ -86,7 +104,13 @@ export async function sendCloudEvent(
         error: message,
         duration: Date.now() - startTime,
       });
-      return { eventId, success: false, error: message };
+      recordCloudEventDrop(input.type, 'network_error');
+      return {
+        eventId,
+        success: false,
+        deliveryMode: 'logged-only',
+        error: message,
+      };
     }
   }
 
@@ -96,8 +120,10 @@ export async function sendCloudEvent(
       eventId,
       type: input.type,
       subject: input.subject,
+      deliveryMode: 'logged-only',
       duration: Date.now() - startTime,
     }
   );
-  return { eventId, success: true };
+  recordCloudEventLoggedOnly(input.type);
+  return { eventId, success: true, deliveryMode: 'logged-only' };
 }

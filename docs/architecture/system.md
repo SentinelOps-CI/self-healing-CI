@@ -1,6 +1,6 @@
 # System architecture
 
-This document describes how Self-Healing CI is structured in this repository, how data flows through it, and which parts are **implemented** versus **roadmap** or optional deployment.
+This document describes how Self-Healing CI is structured in this repository, how data flows through it, and which parts are **implemented** versus **optional gates**.
 
 ## High-level view
 
@@ -22,6 +22,9 @@ flowchart LR
     FS[services/freestyle]
     LN[services/lean]
     MO[services/morph]
+    SA[services/static-analysis]
+    FZ[services/fuzzing]
+    AT[services/attestation]
   end
   subgraph data [Optional infrastructure]
     R[(Redis)]
@@ -35,34 +38,42 @@ flowchart LR
   A --> FS
   A --> LN
   A --> MO
+  A --> SA
+  A --> FZ
+  A --> AT
   WH --> R
   A --> R
 ```
 
-The GitHub App reacts to failed workflow runs (subject to feature flags and allowlists), starts a Temporal workflow, and the worker runs activities that call GitHub APIs, Claude (`@self-healing-ci/claude`), optional Morph patching, test execution, proof validation, merge, and CloudEvents.
+The GitHub App reacts to failed workflow runs (subject to feature flags and allowlists), starts a Temporal workflow, and the worker runs activities that call GitHub APIs, Claude (`@self-healing-ci/claude`), optional Morph patching, test execution, optional peripheral gates, proof validation, merge, and CloudEvents.
 
 ## Components
 
 ### GitHub App (`apps/github-app`)
 
 - Receives GitHub webhooks (workflow runs and related events).
-- Validates payloads and signatures using app secrets.
-- Applies **self-healing** gating: global enable flag, workflow name allowlist (`SELF_HEALING_WORKFLOW_ALLOWLIST`), deduplication, and daily budgets before starting `SelfHealingWorkflow` on Temporal.
+- Validates payloads and signatures using app secrets (Probot raw-body HMAC).
+- Applies **self-healing** gating: global enable flag, workflow name allowlist (`SELF_HEALING_WORKFLOW_ALLOWLIST`), Redis deduplication, and daily budgets (**fail-closed** when Redis is unavailable unless `SELF_HEALING_ALLOW_DEGRADED=true`).
+- Starts `SelfHealingWorkflow` via `@temporalio/client`.
 
 ### Temporal worker (`apps/temporal-worker`)
 
-- Hosts **workflows** (for example `SelfHealingWorkflow`) and **activities**: collect failure context, diagnose with Claude, apply patches (GitHub branch/PR or Morph HTTP when configured), run tests, validate proofs, merge, update status, emit CloudEvents.
-- Persists auxiliary state in **Redis** when `REDIS_URL` is set (deduplication and workflow state helpers).
-- Can expose a small **metrics HTTP server** (see `METRICS_PORT`): `/health`, `/ready`, `/metrics`, and alert-related routes (see `src/metrics-server.ts`).
+- Hosts **workflows** (`SelfHealingWorkflow`) and **activities**: collect failure context, diagnose with Claude, apply patches (GitHub branch/PR or Morph via `MorphClient` when `PATCH_BACKEND=morph`), run tests against the **healing tip SHA**, optional static analysis / fuzz / attestation gates, validate proofs (tri-state), merge, update status, emit CloudEvents.
+- Persists auxiliary state in **Redis** when `REDIS_URL` is set (deduplication, patch locks, budgets).
+- Exposes a **metrics HTTP server** (`METRICS_PORT`): `/health`, `/ready`, `/metrics`, alert routes, and `GET /slo/:repository` (computed from Prometheus counters/gauges). Mutating and metrics routes require `Authorization: Bearer ${METRICS_AUTH_TOKEN}`; default bind is `127.0.0.1`.
+- Activities are wrapped with OpenTelemetry `withTracing` (Jaeger when `JAEGER_ENDPOINT` is reachable).
 
 ### Workspace services (libraries)
 
-| Package                      | Role                                                                                                                                                                |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@self-healing-ci/claude`    | Claude client, failure report building, diagnosis payloads                                                                                                          |
-| `@self-healing-ci/morph`     | Patch application with local validation helpers (used as a library; worker may also call a remote Morph HTTP API for `PATCH_BACKEND=morph`)                         |
-| `@self-healing-ci/freestyle` | Docker-based deterministic test runs (used when worker test mode is `docker` or when integrated via env; optional HTTP adapter documented for `POST /v1/test-runs`) |
-| `@self-healing-ci/lean`      | Lean proof validation workspace logic (used when `LEAN_PROOFS_EXECUTION_MODE=local` or via HTTP when API URL and key are set)                                       |
+| Package                            | Role                                                  | Workflow wiring                                     |
+| ---------------------------------- | ----------------------------------------------------- | --------------------------------------------------- |
+| `@self-healing-ci/claude`          | Claude client, failure report building, diagnosis     | Always (unless dry-run)                             |
+| `@self-healing-ci/morph`           | Unified `MorphClient` (validate + apply)              | When `PATCH_BACKEND=morph`                          |
+| `@self-healing-ci/freestyle`       | Docker / HTTP test runs                               | When test mode is `docker` / `http` / `auto`        |
+| `@self-healing-ci/lean`            | Lean proof check (`lake`/`lean`, no-sorry by default) | When Lean mode configured; empty proofs → `skipped` |
+| `@self-healing-ci/static-analysis` | ESLint / Clippy / Ruff / Semgrep                      | Optional: `SELF_HEALING_STATIC_ANALYSIS=true`       |
+| `@self-healing-ci/fuzzing`         | Differential cargo-fuzz / Fuzzilli                    | Optional: `SELF_HEALING_FUZZ=true`                  |
+| `@self-healing-ci/attestation`     | SLSA + cosign (`execFile`), store `local\|oci\|opa`   | Optional: `SELF_HEALING_ATTESTATION=true`           |
 
 These packages are **not** separate network microservices in the default layout: they are imported by the worker (and/or invoked via HTTP where documented).
 
@@ -78,56 +89,69 @@ sequenceDiagram
   participant CL as Claude service
 
   GA->>TW: Start workflow (installation, repo, run id, …)
-  TW->>GH: Collect logs, commits, metadata
-  TW->>CL: diagnoseFailure (failure report)
-  CL-->>TW: Root cause, patch suggestion, confidence
+  TW->>GH: Collect logs (capped chars / job zips)
+  TW->>CL: diagnoseFailure (optional triage model, then full)
+  CL-->>TW: Root cause, patch suggestion, confidence + token cost metrics
 ```
 
 ### 2. Patch application
 
-- **Default (`PATCH_BACKEND=github` or unset):** activities apply a unified diff on a branch and open/update a PR via the GitHub API (`github-healing-patch` and related code).
-- **Morph (`PATCH_BACKEND=morph` with `MORPH_API_KEY`):** worker posts to the configured Morph HTTP endpoint; the `@self-healing-ci/morph` package is available for richer local validation flows when you wire it that way.
+- **Default (`PATCH_BACKEND=github` or unset):** apply unified diff on a healing branch and open/update a PR; returns `{ branch, headSha }` of the tip.
+- **Morph (`PATCH_BACKEND=morph` with `MORPH_API_KEY`):** worker uses `@self-healing-ci/morph` `MorphClient`; success also returns `{ branch, headSha }`.
+- Path policy rejects `..`, secrets, workflows, etc. (fail-closed).
 
 ### 3. Tests (`run-tests` activity)
 
-Execution mode is controlled by `SELF_HEALING_TEST_EXECUTION_MODE` and related variables:
+Tests run against the **patched** `headSha` / healing branch (not the original failing SHA).
 
-| Mode       | Behavior                                                                                                                          |
-| ---------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `http`     | `POST` to `{FREESTYLE_API_URL}/v1/test-runs` with bearer auth                                                                     |
-| `docker`   | `@self-healing-ci/freestyle` with Docker bind-mount (`FREESTYLE_HOST_WORKSPACE` or `SELF_HEALING_TEST_WORKDIR`)                   |
-| `local`    | Shell command in `SELF_HEALING_TEST_WORKDIR`                                                                                      |
-| `auto`     | Prefer HTTP if API URL and key are set; else optional Docker when `FREESTYLE_USE_DOCKER=true`; else local shell if workdir is set |
-| `disabled` | Skips meaningful execution (returns a clear error)                                                                                |
+| Mode       | Behavior                                                      |
+| ---------- | ------------------------------------------------------------- |
+| `http`     | `POST` to `{FREESTYLE_API_URL}/v1/test-runs` with bearer auth |
+| `docker`   | `@self-healing-ci/freestyle` with Docker bind-mount           |
+| `local`    | Allowlisted argv command in `SELF_HEALING_TEST_WORKDIR`       |
+| `auto`     | Prefer HTTP; else Docker when configured; else local          |
+| `disabled` | Skips meaningful execution                                    |
 
-### 4. Proofs (`validate-proofs` activity)
+### 4. Optional peripheral gates (default **off**)
 
-`LEAN_PROOFS_EXECUTION_MODE` selects **HTTP** (`LEAN_API_URL` + `LEAN_API_KEY`), **local** (`@self-healing-ci/lean` on the worker host), or **auto** (HTTP when configured, otherwise local).
+After tests pass, before/around prove:
+
+| Gate            | Env                                 | Blocks merge when                                                                                                             |
+| --------------- | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Static analysis | `SELF_HEALING_STATIC_ANALYSIS=true` | High or critical findings                                                                                                     |
+| Fuzz smoke      | `SELF_HEALING_FUZZ=true`            | Crash, regression, or divergence                                                                                              |
+| Attestation     | `SELF_HEALING_ATTESTATION=true`     | Cosign/SLSA/policy verify fails                                                                                               |
+| Lean prove      | `LEAN_PROOFS_EXECUTION_MODE`        | Failed proofs; skipped proofs block auto-merge when `SELF_HEALING_REQUIRE_PROOFS` is true (default when Lean mode is enabled) |
+
+Defaults: peripherals off; `SELF_HEALING_AUTO_MERGE=false`; proofs are non-vacuous (empty → `skipped`, never treated as passed).
 
 ### 5. Observability
 
-- **Structured logging** via Winston in apps and services.
-- **Prometheus** metrics from the worker metrics server when enabled (`METRICS_PORT`).
-- **CloudEvents:** activities can POST CloudEvents 1.0 JSON to `CLOUDEVENTS_INGEST_URL` (optional bearer `CLOUDEVENTS_INGEST_TOKEN`).
-- **Jaeger / OpenTelemetry:** optional endpoints and instrumentation exist in dependencies; full production wiring is deployment-specific.
+- **Structured logging** via Winston.
+- **Prometheus** metrics including MTTR, diagnosis/patch/proof rates, CloudEvents delivered / logged-only / drops, and workflow cost tokens/API calls.
+- **SLO endpoint** `GET /slo/:repository` returns computed values from metrics (`dataAvailable: false` when no samples yet)—not a placeholder.
+- **CloudEvents:** POST to `CLOUDEVENTS_INGEST_URL` when set (`delivered`); otherwise `logged-only`. Failed ingest increments drop counters.
+- **Jaeger / OpenTelemetry:** activity spans via `withTracing`.
+
+### 6. Cost controls
+
+- Hard caps: `SELF_HEALING_MAX_LOG_CHARS`, `SELF_HEALING_MAX_CLAUDE_TOKENS`, `SELF_HEALING_MAX_FAILED_JOB_LOGS`, `SELF_HEALING_MAX_COST_TOKENS_PER_RUN` (fail-closed).
+- Optional cheaper first-pass: `SELF_HEALING_TRIAGE_FIRST=true` + `SELF_HEALING_TRIAGE_MODEL`.
+- Global/per-repo daily run budget enforced in the GitHub App (Redis fail-closed).
 
 ## Local development dependencies
 
-- **Redis:** `docker compose up -d redis` (see root `docker-compose.yml`) exposes `6379` by default.
-- **Temporal:** not included in compose; use the [Temporal CLI dev server](https://docs.temporal.io/cli) or a hosted namespace.
+- **Redis:** `docker compose up -d redis` (password from `REDIS_PASSWORD`; bind `127.0.0.1:6379`).
+- **Temporal:** not included in compose; use the Temporal CLI dev server or a hosted namespace. Install CLI via `node scripts/install-temporal-cli.js` (GitHub Releases; prefer `NODE_EXTRA_CA_CERTS` under corp TLS — never disable TLS in CI).
+- **Workflow tests:** `@temporalio/testing` `TestWorkflowEnvironment.createLocal()` — opt-in via `SELF_HEALING_RUN_TEMPORAL_TESTS=true` (CI installs Temporal CLI from GitHub Releases and sets this). Honest `describe.skip` when unset.
+- **Freestyle Docker:** CI job `freestyle-docker` runs real alpine assertions with `SELF_HEALING_REQUIRE_DOCKER=true` (no `continue-on-error`; job gated by `vars.SELF_HEALING_SKIP_DOCKER`). Locally: same env (or `SELF_HEALING_RUN_DOCKER_TESTS=true`) plus a reachable Docker daemon; otherwise the suite skips honestly.
 
 ## Security (summary)
 
-- Webhook HMAC verification, input sanitization helpers, and environment-based configuration are implemented in the GitHub App and shared utilities (see `docs/security/README.md` and `SECURITY.md`).
-- Advanced items such as full **OIDC** for every integration, **service mesh mTLS**, **OPA** everywhere, and **SLSA** attestation pipelines are **not** described as fully deployed in this repo; treat them as hardening goals unless your fork adds them.
+See [docs/security/README.md](../security/README.md). Production expects Redis auth, metrics bearer tokens, execFile-only shell usage, patch path policy, and fail-closed budgets.
 
-## Roadmap and optional stacks
+## Verification
 
-The following appear in older diagrams or long-term plans but are **not** required for the core loop in this repository:
+Phase 4 exit gaps closed locally via: Temporal WorkflowEnvironment tests, worker-restart soak harness, Freestyle Docker integration, Morph tip-SHA contract tests, and documented trust-store install path (no TLS disable in CI).
 
-- Kubernetes deployment manifests as the default
-- PostgreSQL as primary application store (Redis is used for specific worker/github-app state)
-- Full Prometheus/Grafana/Jaeger stacks (metrics endpoint exists; dashboards are yours to deploy)
-- Cosign/SLSA supply-chain automation beyond what individual `services/*` stubs may sketch
-
-Refer to root `README.md` and `.env.example` for what you must configure to run the system end to end.
+Refer to root `README.md` and `.env.example` for configuration.

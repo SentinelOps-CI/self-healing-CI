@@ -1,42 +1,66 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type Redis from 'ioredis';
 import { logger } from '../utils/logger.js';
 import { SecurityUtils } from '../utils/security.js';
 
 /**
- * Security middleware for Fastify server
+ * Security middleware for the owned Fastify 5 server.
+ * Relies on Probot createNodeMiddleware for webhook HMAC (raw body).
+ * Does not re-verify JSON.stringify(body) signatures.
  */
 export class SecurityMiddleware {
+  private static redis: Redis | null = null;
+
+  static setRedis(redis: Redis | null): void {
+    this.redis = redis;
+  }
+
   /**
    * Register security middleware with Fastify
    */
-  static register(app: FastifyInstance): void {
-    // Security headers
+  static register(app: FastifyInstance, redis?: Redis | null): void {
+    if (redis !== undefined) {
+      this.redis = redis;
+    }
+
+    app.addHook('onRequest', this.rejectTabContentType);
     app.addHook('onRequest', this.addSecurityHeaders);
-
-    // CORS protection
     app.addHook('onRequest', this.handleCORS);
-
-    // Rate limiting
     app.addHook('onRequest', this.rateLimit);
-
-    // Request validation
     app.addHook('preValidation', this.validateRequest);
-
-    // Error handling
     app.setErrorHandler(this.handleError);
 
     logger.info('Security middleware registered');
   }
 
   /**
-   * Add security headers to all responses
+   * Defense in depth for Content-Type tab bypass (GHSA-jx2c-rxcm-jvmq).
+   * Fastify >=5.7.2 patches this; reject tabs regardless.
+   */
+  private static rejectTabContentType(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    done: () => void
+  ): void {
+    const contentType = request.headers['content-type'];
+    if (typeof contentType === 'string' && contentType.includes('\t')) {
+      reply.status(400).send({
+        error: 'Bad Request',
+        message: 'Invalid Content-Type header',
+      });
+      return;
+    }
+    done();
+  }
+
+  /**
+   * Add security headers without unsafe-inline / unsafe-eval.
    */
   private static addSecurityHeaders(
     request: FastifyRequest,
     reply: FastifyReply,
     done: () => void
   ): void {
-    // Security headers
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
     reply.header('X-XSS-Protection', '1; mode=block');
@@ -46,22 +70,21 @@ export class SecurityMiddleware {
       'geolocation=(), microphone=(), camera=()'
     );
 
-    // Content Security Policy
     const csp = [
       "default-src 'self'",
-      "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
-      "style-src 'self' 'unsafe-inline'",
+      "script-src 'self'",
+      "style-src 'self'",
       "img-src 'self' data: https:",
       "font-src 'self'",
-      "connect-src 'self' https://api.github.com https://api.claude.ai",
+      "connect-src 'self' https://api.github.com https://api.anthropic.com",
       "frame-ancestors 'none'",
       "base-uri 'self'",
       "form-action 'self'",
+      "object-src 'none'",
     ].join('; ');
 
     reply.header('Content-Security-Policy', csp);
 
-    // HSTS for HTTPS
     if (request.protocol === 'https') {
       reply.header(
         'Strict-Transport-Security',
@@ -72,9 +95,6 @@ export class SecurityMiddleware {
     done();
   }
 
-  /**
-   * Handle CORS requests
-   */
   private static handleCORS(
     request: FastifyRequest,
     reply: FastifyReply,
@@ -95,7 +115,6 @@ export class SecurityMiddleware {
       reply.header('Access-Control-Max-Age', '86400');
     }
 
-    // Handle preflight requests
     if (request.method === 'OPTIONS') {
       reply.status(200).send();
       return;
@@ -105,29 +124,26 @@ export class SecurityMiddleware {
   }
 
   /**
-   * Basic rate limiting
+   * Redis sliding-window rate limiting (async Fastify hook).
    */
-  private static rateLimit(
+  private static async rateLimit(
     request: FastifyRequest,
-    reply: FastifyReply,
-    done: () => void
-  ): void {
+    reply: FastifyReply
+  ): Promise<void> {
     const clientId = request.ip || 'unknown';
+    const allowed = await SecurityUtils.checkRateLimit(clientId, this.redis);
 
-    if (!SecurityUtils.checkRateLimit(clientId)) {
-      reply.status(429).send({
+    if (!allowed) {
+      await reply.status(429).send({
         error: 'Too Many Requests',
         message: 'Rate limit exceeded. Please try again later.',
         retryAfter: 60,
       });
-      return;
     }
-
-    done();
   }
 
   /**
-   * Validate incoming requests
+   * Validate incoming requests. Webhook signature verification is left to Probot.
    */
   private static validateRequest(
     request: FastifyRequest,
@@ -135,10 +151,8 @@ export class SecurityMiddleware {
     done: () => void
   ): void {
     try {
-      // Validate content length
       const contentLength = parseInt(request.headers['content-length'] || '0');
       if (contentLength > 10 * 1024 * 1024) {
-        // 10MB limit
         reply.status(413).send({
           error: 'Payload Too Large',
           message: 'Request body too large',
@@ -146,32 +160,17 @@ export class SecurityMiddleware {
         return;
       }
 
-      // Validate content type for POST requests
       if (request.method === 'POST') {
         const contentType = request.headers['content-type'];
-        if (!contentType || !contentType.includes('application/json')) {
+        // Probot webhook posts are application/json; skip strict check for health tools
+        if (
+          contentType &&
+          !contentType.includes('application/json') &&
+          !contentType.includes('application/x-www-form-urlencoded')
+        ) {
           reply.status(400).send({
             error: 'Bad Request',
             message: 'Invalid content type. Expected application/json',
-          });
-          return;
-        }
-      }
-
-      // Validate GitHub webhook signature for webhook endpoints
-      if (request.url.includes('/webhook')) {
-        const signature = request.headers['x-hub-signature-256'] as string;
-        const payload = JSON.stringify(request.body || {});
-        const secret = process.env['GITHUB_WEBHOOK_SECRET'];
-
-        if (
-          !signature ||
-          !secret ||
-          !SecurityUtils.validateGitHubWebhook(payload, signature, secret)
-        ) {
-          reply.status(401).send({
-            error: 'Unauthorized',
-            message: 'Invalid webhook signature',
           });
           return;
         }
@@ -187,9 +186,6 @@ export class SecurityMiddleware {
     }
   }
 
-  /**
-   * Handle errors securely
-   */
   private static handleError(
     error: Error,
     request: FastifyRequest,
@@ -203,7 +199,6 @@ export class SecurityMiddleware {
       userAgent: request.headers['user-agent'],
     });
 
-    // Don't expose internal errors to clients
     const statusCode = reply.statusCode || 500;
     const isClientError = statusCode >= 400 && statusCode < 500;
 

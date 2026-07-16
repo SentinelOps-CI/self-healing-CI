@@ -14,6 +14,8 @@
     "rateLimiting": {
       "windowMs": 60000,
       "maxRequests": 100,
+      "backend": "redis",
+      "failClosed": true,
       "skipSuccessfulRequests": false,
       "skipFailedRequests": false
     },
@@ -32,30 +34,35 @@
       },
       "csp": {
         "default-src": ["'self'"],
-        "script-src": ["'self'", "'unsafe-inline'", "'unsafe-eval'"],
-        "style-src": ["'self'", "'unsafe-inline'"],
+        "script-src": ["'self'"],
+        "style-src": ["'self'"],
         "img-src": ["'self'", "data:", "https:"],
         "font-src": ["'self'"],
         "connect-src": [
           "'self'",
           "https://api.github.com",
-          "https://api.claude.ai"
+          "https://api.anthropic.com"
         ],
         "frame-ancestors": ["'none'"],
         "base-uri": ["'self'"],
-        "form-action": ["'self'"]
+        "form-action": ["'self'"],
+        "object-src": ["'none'"]
       }
     },
     "authentication": {
       "githubWebhook": {
         "signatureValidation": true,
-        "secretMinLength": 16
+        "secretMinLength": 16,
+        "verifier": "probot-raw-body"
       },
-      "jwt": {
-        "algorithm": "RS256",
-        "expiresIn": "1h",
-        "refreshTokenExpiresIn": "7d"
+      "metrics": {
+        "scheme": "Bearer",
+        "envToken": "METRICS_AUTH_TOKEN"
       }
+    },
+    "budget": {
+      "redisRequired": true,
+      "allowDegradedEnv": "SELF_HEALING_ALLOW_DEGRADED"
     },
     "logging": {
       "securityEvents": true,

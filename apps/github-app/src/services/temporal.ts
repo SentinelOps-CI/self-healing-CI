@@ -1,6 +1,11 @@
-import type { WorkflowHandle } from '@temporalio/client';
-import { Client, Connection, WorkflowClient } from '@temporalio/client';
+import type {
+  Client as TemporalSdkClient,
+  WorkflowHandle,
+} from '@temporalio/client';
+import { Client, Connection } from '@temporalio/client';
 import { logger } from '../utils/logger.js';
+
+type WorkflowClient = TemporalSdkClient['workflow'];
 
 export interface TemporalConfig {
   namespace?: string;

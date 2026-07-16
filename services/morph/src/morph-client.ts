@@ -1,14 +1,16 @@
-import axios from 'axios';
 import { execa } from 'execa';
-import { simpleGit, SimpleGit } from 'simple-git';
-import { logger } from './logger.js';
+import { simpleGit, type SimpleGit } from 'simple-git';
 import {
+  morphApplyPatchHttp,
+  morphHttpOptionsFromEnv,
+} from './http-adapter.js';
+import { logger } from './logger.js';
+import { DEFAULT_VALIDATION_RULES, PatchSafetyLevel } from './types/patch.js';
+import type {
   CompilationResult,
   CompilationValidator,
-  DEFAULT_VALIDATION_RULES,
   PatchRequest,
   PatchResult,
-  PatchSafetyLevel,
 } from './types/patch.js';
 import { JavaScriptValidator } from './validators/javascript-validator.js';
 import { RustValidator } from './validators/rust-validator.js';
@@ -20,6 +22,13 @@ export interface MorphClientOptions {
   timeoutMs?: number;
   maxRetries?: number;
   validationRules?: typeof DEFAULT_VALIDATION_RULES;
+  /**
+   * When true (default for worker remote apply), skip local clone+compile.
+   * Format/safety validation still runs.
+   */
+  skipLocalCompilation?: boolean;
+  /** Morph HTTP apply path; default `/apply`. */
+  applyPath?: string;
 }
 
 export class MorphClient {
@@ -29,30 +38,48 @@ export class MorphClient {
   private readonly maxRetries: number;
   private readonly validationRules: typeof DEFAULT_VALIDATION_RULES;
   private readonly validators: Map<string, CompilationValidator>;
+  private readonly skipLocalCompilation: boolean;
+  private readonly applyPath: string;
 
   constructor(options: MorphClientOptions) {
     this.apiKey = options.apiKey;
-    this.apiUrl = options.apiUrl;
+    this.apiUrl = options.apiUrl.replace(/\/$/, '');
     this.timeoutMs = options.timeoutMs || 30000;
     this.maxRetries = options.maxRetries || 2;
     this.validationRules = options.validationRules || DEFAULT_VALIDATION_RULES;
+    this.skipLocalCompilation = options.skipLocalCompilation ?? false;
+    this.applyPath = options.applyPath?.trim() || '/apply';
 
-    // Initialize validators
-    this.validators = new Map([
+    this.validators = new Map<string, CompilationValidator>([
       ['typescript', new TypeScriptValidator()],
       ['rust', new RustValidator()],
       ['javascript', new JavaScriptValidator()],
     ]);
   }
 
+  /** Construct from MORPH_* env vars. Returns null when MORPH_API_KEY is unset. */
+  static fromEnv(env: NodeJS.ProcessEnv = process.env): MorphClient | null {
+    const opts = morphHttpOptionsFromEnv(env);
+    if (!opts) return null;
+    return new MorphClient({
+      apiKey: opts.apiKey,
+      apiUrl: opts.apiUrl,
+      timeoutMs: opts.timeoutMs,
+      applyPath: opts.applyPath,
+      // Worker remote path: validate format locally, apply via HTTP only.
+      skipLocalCompilation: true,
+    });
+  }
+
   /**
-   * Apply patch with compilation validation
+   * Apply patch with format validation and Morph HTTP apply.
+   * Optionally runs local compilation validation when skipLocalCompilation is false.
    */
   async applyPatch(request: PatchRequest): Promise<PatchResult> {
     const startTime = Date.now();
     const patchId = `morph-${Date.now()}-${Math.random()
       .toString(36)
-      .substr(2, 9)}`;
+      .slice(2, 11)}`;
 
     logger.info('Applying patch with Morph', {
       patchId,
@@ -60,55 +87,61 @@ export class MorphClient {
       headSha: request.headSha,
       rootCause: request.rootCause,
       maxRetries: request.maxRetries,
+      skipLocalCompilation: this.skipLocalCompilation,
     });
 
     try {
-      // Validate patch before application
       const validationResult = await this.validatePatch(request);
       if (!validationResult.success) {
         return {
           success: false,
+          filesChanged: [],
+          compilationErrors: [],
           validationErrors: validationResult.errors,
           duration: Date.now() - startTime,
           retryCount: 0,
         };
       }
 
-      // Apply patch using Morph API
       const morphResult = await this.applyPatchWithMorph(request, patchId);
       if (!morphResult.success) {
         return {
           success: false,
+          filesChanged: [],
+          compilationErrors: [],
+          validationErrors: [],
           error: morphResult.error,
           duration: Date.now() - startTime,
           retryCount: 0,
         };
       }
 
-      // Validate compilation after patch
-      const compilationResult = await this.validateCompilation(request);
-
-      if (!compilationResult.success) {
-        // If compilation fails, retry with compiler diagnostics
-        return await this.handleCompilationFailure(
-          request,
-          compilationResult,
-          startTime
-        );
+      if (!this.skipLocalCompilation) {
+        const compilationResult = await this.validateCompilation(request);
+        if (!compilationResult.success) {
+          return await this.handleCompilationFailure(
+            request,
+            compilationResult,
+            startTime
+          );
+        }
       }
 
-      // Patch applied successfully
       logger.info('Patch applied successfully', {
         patchId,
         filesChanged: morphResult.changes.length,
-        compilationSuccess: compilationResult.success,
         duration: Date.now() - startTime,
       });
 
+      const tipSha = morphResult.headSha ?? morphResult.patchId;
       return {
         success: true,
-        patchSha: morphResult.patchId,
+        patchSha: tipSha,
+        headSha: tipSha,
+        branch: morphResult.branch,
         filesChanged: morphResult.changes.map(c => c.file),
+        compilationErrors: [],
+        validationErrors: [],
         duration: Date.now() - startTime,
         retryCount: 0,
       };
@@ -121,6 +154,9 @@ export class MorphClient {
 
       return {
         success: false,
+        filesChanged: [],
+        compilationErrors: [],
+        validationErrors: [],
         error: error instanceof Error ? error.message : 'Unknown error',
         duration: Date.now() - startTime,
         retryCount: 0,
@@ -128,76 +164,71 @@ export class MorphClient {
     }
   }
 
-  /**
-   * Apply patch using Morph API
-   */
   private async applyPatchWithMorph(
     request: PatchRequest,
     patchId: string
   ): Promise<{
     success: boolean;
     patchId?: string;
+    headSha?: string;
+    branch?: string;
     changes: Array<{ file: string; content: string; operation: string }>;
     error?: string;
   }> {
-    try {
-      const response = await axios.post(
-        `${this.apiUrl}/apply-patch`,
-        {
-          patchId,
-          repository: request.repository,
-          headSha: request.headSha,
-          branch: request.branch,
-          patch: request.patch,
-          rootCause: request.rootCause,
-          installationId: request.installationId,
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${this.apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          timeout: this.timeoutMs,
-        }
-      );
+    const http = await morphApplyPatchHttp({
+      apiKey: this.apiKey,
+      apiUrl: this.apiUrl,
+      applyPath: this.applyPath,
+      patchId,
+      repository: request.repository,
+      headSha: request.headSha,
+      branch: request.branch,
+      patch: request.patch,
+      rootCause: request.rootCause,
+      installationId: request.installationId,
+      ...(request.healingBranch
+        ? { healingBranch: request.healingBranch }
+        : {}),
+      timeoutMs: this.timeoutMs,
+    });
 
-      return {
-        success: true,
-        patchId: response.data.patchId,
-        changes: response.data.changes || [],
-      };
-    } catch (error) {
-      if (axios.isAxiosError(error)) {
-        return {
-          success: false,
-          error: error.response?.data?.error || error.message,
-          changes: [],
-        };
-      }
-
+    if (!http.success) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Unknown error',
+        ...(http.error ? { error: http.error } : {}),
         changes: [],
       };
     }
+
+    const changes =
+      http.changes ??
+      (http.filesChanged ?? []).map(file => ({
+        file,
+        content: '',
+        operation: 'update',
+      }));
+
+    return {
+      success: true,
+      patchId: http.headSha ?? http.patchSha ?? patchId,
+      ...(http.branch ? { branch: http.branch } : {}),
+      ...(http.headSha || http.patchSha
+        ? { headSha: http.headSha ?? http.patchSha }
+        : {}),
+      changes,
+    };
   }
 
-  /**
-   * Validate patch before application
-   */
   private async validatePatch(request: PatchRequest): Promise<{
     success: boolean;
     errors: string[];
   }> {
     const errors: string[] = [];
 
-    // Check patch format
     if (!this.isValidPatchFormat(request.patch)) {
       errors.push('Invalid patch format');
     }
 
-    // Check file changes count
     const fileChanges = this.parsePatchFiles(request.patch);
     if (fileChanges.length > this.validationRules.maxFileChanges) {
       errors.push(
@@ -205,7 +236,6 @@ export class MorphClient {
       );
     }
 
-    // Check lines changed
     const linesChanged = this.countLinesChanged(request.patch);
     if (linesChanged > this.validationRules.maxLinesChanged) {
       errors.push(
@@ -213,7 +243,6 @@ export class MorphClient {
       );
     }
 
-    // Check file types
     for (const file of fileChanges) {
       const fileExt = this.getFileExtension(file);
       if (!this.validationRules.allowedFileTypes.includes(fileExt)) {
@@ -221,14 +250,12 @@ export class MorphClient {
       }
     }
 
-    // Check for forbidden patterns
     for (const pattern of this.validationRules.forbiddenPatterns) {
       if (pattern.test(request.patch)) {
         errors.push(`Forbidden pattern found in patch: ${pattern.source}`);
       }
     }
 
-    // Check safety level
     const safetyLevel = this.assessPatchSafety(request);
     if (safetyLevel === PatchSafetyLevel.DANGEROUS) {
       errors.push('Patch safety level is DANGEROUS - manual review required');
@@ -240,32 +267,25 @@ export class MorphClient {
     };
   }
 
-  /**
-   * Validate compilation after patch
-   */
   private async validateCompilation(
     request: PatchRequest
   ): Promise<CompilationResult> {
     const workspacePath = `/tmp/morph-workspace-${Date.now()}`;
 
     try {
-      // Clone repository to temporary workspace
       await this.cloneRepository(
         request.repository,
         request.headSha,
         workspacePath
       );
-
-      // Apply patch to workspace
       await this.applyPatchToWorkspace(request.patch, workspacePath);
 
-      // Detect primary language and validate
       const primaryLanguage = await this.detectPrimaryLanguage(workspacePath);
       const validator = this.validators.get(primaryLanguage);
 
       if (!validator) {
         return {
-          success: true, // No validator available, assume success
+          success: true,
           errors: [],
           warnings: [`No validator available for language: ${primaryLanguage}`],
           duration: 0,
@@ -280,18 +300,15 @@ export class MorphClient {
         errors: [
           error instanceof Error ? error.message : 'Unknown compilation error',
         ],
+        warnings: [],
         duration: 0,
         language: 'unknown',
       };
     } finally {
-      // Cleanup workspace
       await this.cleanupWorkspace(workspacePath);
     }
   }
 
-  /**
-   * Handle compilation failure with retry logic
-   */
   private async handleCompilationFailure(
     request: PatchRequest,
     compilationResult: CompilationResult,
@@ -327,13 +344,9 @@ export class MorphClient {
     };
   }
 
-  /**
-   * Assess patch safety level
-   */
   private assessPatchSafety(request: PatchRequest): PatchSafetyLevel {
     let riskScore = 0;
 
-    // Risk factors
     if (request.rootCause === 'API_CHANGE') riskScore += 0.3;
     if (request.rootCause === 'DEP_UPGRADE') riskScore += 0.2;
     if (request.rootCause === 'CONFIG_ERROR') riskScore += 0.1;
@@ -351,7 +364,6 @@ export class MorphClient {
     )
       riskScore += 0.3;
 
-    // Determine safety level
     if (
       riskScore <= this.validationRules.safetyThresholds[PatchSafetyLevel.SAFE]
     ) {
@@ -365,16 +377,11 @@ export class MorphClient {
       riskScore <= this.validationRules.safetyThresholds[PatchSafetyLevel.HIGH]
     ) {
       return PatchSafetyLevel.HIGH;
-    } else {
-      return PatchSafetyLevel.DANGEROUS;
     }
+    return PatchSafetyLevel.DANGEROUS;
   }
 
-  /**
-   * Utility methods
-   */
   private isValidPatchFormat(patch: string): boolean {
-    // Basic unified diff format validation
     const lines = patch.split('\n');
     return lines.some(
       line =>
@@ -386,29 +393,23 @@ export class MorphClient {
 
   private parsePatchFiles(patch: string): string[] {
     const files: string[] = [];
-    const lines = patch.split('\n');
-
-    for (const line of lines) {
+    for (const line of patch.split('\n')) {
       if (line.startsWith('diff --git')) {
         const match = line.match(/diff --git a\/(.+) b\/(.+)/);
-        if (match) {
+        if (match?.[1]) {
           files.push(match[1]);
         }
       }
     }
-
-    return [...new Set(files)]; // Remove duplicates
+    return [...new Set(files)];
   }
 
   private countLinesChanged(patch: string): number {
     let linesChanged = 0;
-    const lines = patch.split('\n');
-
-    for (const line of lines) {
+    for (const line of patch.split('\n')) {
       if (line.startsWith('+') && !line.startsWith('+++')) linesChanged++;
       if (line.startsWith('-') && !line.startsWith('---')) linesChanged++;
     }
-
     return linesChanged;
   }
 
@@ -443,7 +444,6 @@ export class MorphClient {
   }
 
   private async detectPrimaryLanguage(workspacePath: string): Promise<string> {
-    // Simple language detection based on file presence
     const { stdout } = await execa(
       'find',
       [

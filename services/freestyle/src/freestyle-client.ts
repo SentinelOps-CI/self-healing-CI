@@ -21,6 +21,41 @@ export interface FreestyleClientOptions {
   flakinessThreshold?: number;
 }
 
+/**
+ * Deterministic Freestyle success: require **all** completed retries to pass (n/n).
+ * `FREESTYLE_SUCCESS_QUORUM=all` (default). A positive integer N requires at least
+ * N passes and zero failures among completed attempts.
+ * Non-deterministic suites still succeed if any attempt passed.
+ */
+export function evaluateDeterministicRetrySuccess(
+  results: Array<{ success: boolean }>,
+  deterministic: boolean,
+  _plannedRetries?: number
+): boolean {
+  if (results.length === 0) {
+    return false;
+  }
+  if (!deterministic) {
+    return results.some(r => r.success);
+  }
+
+  const passes = results.filter(r => r.success).length;
+  const failures = results.length - passes;
+  const quorumRaw =
+    process.env['FREESTYLE_SUCCESS_QUORUM']?.trim().toLowerCase() || 'all';
+
+  if (quorumRaw === 'all' || quorumRaw === '') {
+    return failures === 0;
+  }
+
+  const quorum = parseInt(quorumRaw, 10);
+  if (!Number.isFinite(quorum) || quorum < 1) {
+    return failures === 0;
+  }
+  // Quorum still forbids any failure (no flaky-green); requires >= N passes.
+  return failures === 0 && passes >= quorum;
+}
+
 export class FreestyleClient {
   private docker: Docker;
   private readonly defaultTimeout: number;
@@ -36,6 +71,18 @@ export class FreestyleClient {
     this.maxRetries = options.maxRetries || 3;
     this.flakinessThreshold = options.flakinessThreshold || 0.2;
     this.registryUrl = options.registryUrl;
+  }
+
+  /**
+   * Probe Docker daemon availability (for CI gating / health checks).
+   */
+  async pingDocker(): Promise<boolean> {
+    try {
+      await this.docker.ping();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -56,11 +103,13 @@ export class FreestyleClient {
       retryCount: request.retryCount,
     });
 
+    let containerId: string | undefined;
+
     try {
       const testSuiteConfig = this.getTestSuiteConfig(request);
 
-      // Create deterministic container
-      const containerId = await this.createDeterministicContainer(
+      // Create deterministic container (long-lived entrypoint; tests via exec)
+      containerId = await this.createDeterministicContainer(
         request,
         testSuiteConfig
       );
@@ -82,7 +131,11 @@ export class FreestyleClient {
       const executionTrace = this.generateExecutionTrace(retryResults, request);
 
       const duration = Date.now() - startTime;
-      const success = retryResults.some(result => result.success);
+      const success = evaluateDeterministicRetrySuccess(
+        retryResults,
+        testSuiteConfig.deterministic,
+        request.retryCount
+      );
 
       logger.info('Test execution completed', {
         executionId,
@@ -113,6 +166,10 @@ export class FreestyleClient {
         duration: Date.now() - startTime,
         error: error instanceof Error ? error.message : 'Unknown error',
       };
+    } finally {
+      if (containerId) {
+        await this.removeContainer(containerId);
+      }
     }
   }
 
@@ -138,13 +195,14 @@ export class FreestyleClient {
       ...(testSuiteConfig.deterministic && { DETERMINISTIC: 'true' }),
     };
 
-    // Create container with deterministic settings
+    // Keep container alive for exec-based test runs. Using the suite command as
+    // container Cmd + AutoRemove would exit/remove before exec could run.
     const container = await this.docker.createContainer({
       Image: `${request.containerConfig.image}:${request.containerConfig.tag}`,
       name: containerName,
       Env: Object.entries(environment).map(([key, value]) => `${key}=${value}`),
       WorkingDir: request.containerConfig.workingDir,
-      Cmd: testSuiteConfig.command,
+      Cmd: ['tail', '-f', '/dev/null'],
       HostConfig: {
         Memory: this.parseMemory(request.containerConfig.memory),
         CpuQuota: this.parseCpu(request.containerConfig.cpu),
@@ -152,7 +210,7 @@ export class FreestyleClient {
           vol => `${vol.host}:${vol.container}:${vol.mode}`
         ),
         PortBindings: this.createPortBindings(request.containerConfig.ports),
-        AutoRemove: true,
+        AutoRemove: false,
         NetworkMode: 'bridge',
       },
       Labels: {
@@ -165,6 +223,26 @@ export class FreestyleClient {
 
     await container.start();
     return container.id;
+  }
+
+  /**
+   * Best-effort container teardown after exec-based runs.
+   */
+  private async removeContainer(containerId: string): Promise<void> {
+    try {
+      const container = this.docker.getContainer(containerId);
+      try {
+        await container.stop({ t: 2 });
+      } catch {
+        // already stopped
+      }
+      await container.remove({ force: true });
+    } catch (error) {
+      logger.warn('Failed to remove Freestyle container', {
+        containerId,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
   }
 
   /**
@@ -275,13 +353,30 @@ export class FreestyleClient {
           output += data;
         });
 
-        stream.on('end', () => {
+        stream.on('end', async () => {
           clearTimeout(timeout);
           const duration = Date.now() - startTime;
 
-          // Determine success based on output
-          const success = this.determineTestSuccess(output, errorOutput);
+          let exitCode = 0;
+          try {
+            const inspected = await exec.inspect();
+            exitCode =
+              typeof inspected.ExitCode === 'number' ? inspected.ExitCode : 0;
+          } catch {
+            // fall through to output heuristics
+          }
 
+          if (exitCode !== 0) {
+            resolve({
+              success: false,
+              duration,
+              error: errorOutput || `Command exited with code ${exitCode}`,
+              output,
+            });
+            return;
+          }
+
+          const success = this.determineTestSuccess(output, errorOutput);
           resolve({
             success,
             duration,
@@ -490,7 +585,7 @@ export class FreestyleClient {
         timeout: request.containerConfig.timeout,
         retryCount: request.retryCount,
         flakinessThreshold: this.flakinessThreshold,
-        deterministic: false,
+        deterministic: true,
         seedRequired: false,
       };
     }

@@ -28,9 +28,8 @@ export class JavaScriptValidator implements CompilationValidator {
 
     try {
       // Check if JavaScript/ESLint is available
-      const hasJavaScript = await this.checkJavaScriptAvailability(
-        workspacePath
-      );
+      const hasJavaScript =
+        await this.checkJavaScriptAvailability(workspacePath);
       if (!hasJavaScript) {
         return {
           success: true,
@@ -70,6 +69,7 @@ export class JavaScriptValidator implements CompilationValidator {
             ? error.message
             : 'JavaScript validation failed',
         ],
+        warnings: [],
         duration: Date.now() - startTime,
         language: 'javascript',
       };

@@ -1,9 +1,10 @@
 import { log } from '@temporalio/activity';
-import axios from 'axios';
+import { MorphClient } from '@self-healing-ci/morph';
 import { getSelfHealingEnv } from '../config/self-healing-env.js';
 import { applyUnifiedDiffOnGitHub } from '../services/github-healing-patch.js';
 import { logger } from '../utils/logger.js';
 import { RootCause } from '../workflows/self-healing-workflow.js';
+import { mapMorphApplyResult } from './morph-tip.js';
 
 export interface ApplyPatchInput {
   repository: string;
@@ -17,13 +18,21 @@ export interface ApplyPatchInput {
 
 export interface ApplyPatchResult {
   success: boolean;
+  /** Healing branch tip after the patch. */
+  branch?: string;
+  /** Commit SHA of the healing tip (tests must run against this). */
+  headSha?: string;
+  /** @deprecated Prefer headSha. */
   patchSha?: string;
   filesChanged?: string[];
   error?: string;
 }
 
+export { mapMorphApplyResult } from './morph-tip.js';
+
 /**
- * Activity to apply patches (Morph HTTP API when configured, otherwise GitHub branch + PR).
+ * Activity to apply patches (Morph client when configured, otherwise GitHub branch + PR).
+ * On success, returns `{ branch, headSha }` of the healing tip.
  */
 export async function applyPatch(
   input: ApplyPatchInput
@@ -37,62 +46,45 @@ export async function applyPatch(
   });
 
   const env = getSelfHealingEnv();
+  const healingBranch = `self-healing-ci/${input.workflowRunId}-${input.headSha.substring(0, 7)}`;
 
   try {
     if (env.dryRun) {
       logger.info('Dry run: skipping patch application', { activityId });
-      return { success: true, patchSha: 'dry-run' };
+      return {
+        success: true,
+        branch: healingBranch,
+        headSha: input.headSha,
+        patchSha: 'dry-run',
+      };
     }
 
     if (!input.patch?.trim()) {
       return { success: false, error: 'Empty patch' };
     }
 
-    if (env.patchBackend === 'morph' && process.env['MORPH_API_KEY']) {
-      const apiUrl = process.env['MORPH_API_URL'] || 'https://api.morph.dev';
-      try {
-        const res = await axios.post<{
-          patchSha?: string;
-          filesChanged?: string[];
-        }>(
-          `${apiUrl.replace(/\/$/, '')}/apply`,
-          {
-            repository: input.repository,
-            headSha: input.headSha,
-            branch: input.branch,
-            patch: input.patch,
-            rootCause: input.rootCause,
-            installationId: input.installationId,
-          },
-          {
-            headers: {
-              Authorization: `Bearer ${process.env['MORPH_API_KEY']}`,
-              'Content-Type': 'application/json',
-            },
-            timeout: 120_000,
-            validateStatus: () => true,
-          }
-        );
-        if (res.status >= 200 && res.status < 300) {
-          return {
-            success: true,
-            patchSha: res.data.patchSha,
-            filesChanged: res.data.filesChanged,
-          };
-        }
+    if (env.patchBackend === 'morph') {
+      const morph = MorphClient.fromEnv();
+      if (!morph) {
         return {
           success: false,
-          error: `Morph API HTTP ${res.status}`,
-        };
-      } catch (e) {
-        return {
-          success: false,
-          error: e instanceof Error ? e.message : 'Morph request failed',
+          error: 'PATCH_BACKEND=morph requires MORPH_API_KEY',
         };
       }
-    }
 
-    const healingBranch = `self-healing-ci/${input.workflowRunId}-${input.headSha.substring(0, 7)}`;
+      const result = await morph.applyPatch({
+        repository: input.repository,
+        headSha: input.headSha,
+        branch: input.branch,
+        patch: input.patch,
+        rootCause: input.rootCause,
+        installationId: input.installationId,
+        maxRetries: 2,
+        healingBranch,
+      });
+
+      return mapMorphApplyResult(result, healingBranch);
+    }
 
     const gh = await applyUnifiedDiffOnGitHub({
       repository: input.repository,
@@ -104,21 +96,24 @@ export async function applyPatch(
       workflowRunId: input.workflowRunId,
     });
 
-    if (!gh.success) {
+    if (!gh.success || !gh.headSha || !gh.branch) {
       return { success: false, error: gh.error || 'GitHub patch failed' };
     }
 
     logger.info('Patch applied successfully', {
       activityId,
       repository: input.repository,
-      patchSha: gh.patchSha,
+      branch: gh.branch,
+      headSha: gh.headSha,
       filesChanged: gh.filesChanged,
       duration: Date.now() - startTime,
     });
 
     return {
       success: true,
-      patchSha: gh.patchSha,
+      branch: gh.branch,
+      headSha: gh.headSha,
+      patchSha: gh.headSha,
       filesChanged: gh.filesChanged,
     };
   } catch (error) {

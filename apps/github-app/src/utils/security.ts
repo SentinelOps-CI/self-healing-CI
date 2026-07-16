@@ -4,6 +4,7 @@ import {
   randomBytes,
   timingSafeEqual,
 } from 'node:crypto';
+import type Redis from 'ioredis';
 
 import { logger } from './logger.js';
 
@@ -39,6 +40,13 @@ export class SecurityUtils {
     /(\b(union|select|insert|update|delete|drop|create|alter|exec|execute|script)\b)/gi,
     /(--|\/\*|\*\/|xp_|sp_)/gi,
     /(\b(and|or)\s+\d+\s*=\s*\d+)/gi,
+  ];
+
+  private static readonly PRIVATE_KEY_MARKERS = [
+    '-----BEGIN RSA PRIVATE KEY-----',
+    '-----BEGIN PRIVATE KEY-----',
+    '-----BEGIN EC PRIVATE KEY-----',
+    '-----BEGIN OPENSSH PRIVATE KEY-----',
   ];
 
   /**
@@ -83,7 +91,8 @@ export class SecurityUtils {
   }
 
   /**
-   * Validate GitHub webhook signature
+   * Validate GitHub webhook signature against a raw body string.
+   * Prefer Probot's built-in raw-body verification for HTTP webhooks.
    */
   static validateGitHubWebhook(
     payload: string,
@@ -95,10 +104,12 @@ export class SecurityUtils {
         .update(payload)
         .digest('hex')}`;
 
-      return timingSafeEqual(
-        Buffer.from(signature),
-        Buffer.from(expectedSignature)
-      );
+      const sigBuf = Buffer.from(signature);
+      const expBuf = Buffer.from(expectedSignature);
+      if (sigBuf.length !== expBuf.length) {
+        return false;
+      }
+      return timingSafeEqual(sigBuf, expBuf);
     } catch (error) {
       logger.error('GitHub webhook validation failed:', error);
       return false;
@@ -120,15 +131,58 @@ export class SecurityUtils {
   }
 
   /**
-   * Rate limiting check
+   * Redis sliding-window rate limit.
+   * Returns true if the request is allowed.
+   * Fail-closed when Redis is unavailable unless SELF_HEALING_ALLOW_DEGRADED=true.
    */
-  static checkRateLimit(
+  static async checkRateLimit(
     identifier: string,
-    currentTime: number = Date.now()
-  ): boolean {
-    void identifier;
-    void currentTime;
-    return true;
+    redis: Redis | null,
+    currentTime: number = Date.now(),
+    config: Pick<
+      SecurityConfig,
+      'rateLimitWindowMs' | 'maxRequestsPerWindow'
+    > = this.DEFAULT_CONFIG
+  ): Promise<boolean> {
+    if (!redis) {
+      if (process.env['SELF_HEALING_ALLOW_DEGRADED'] === 'true') {
+        logger.warn('Rate limit skipped: Redis unavailable (degraded mode)');
+        return true;
+      }
+      logger.error('Rate limit deny: Redis unavailable (fail-closed)');
+      return false;
+    }
+
+    const windowMs = config.rateLimitWindowMs;
+    const max = config.maxRequestsPerWindow;
+    const key = `rate_limit:${identifier}`;
+    const windowStart = currentTime - windowMs;
+
+    try {
+      const pipeline = redis.pipeline();
+      pipeline.zremrangebyscore(key, 0, windowStart);
+      pipeline.zadd(key, currentTime, `${currentTime}:${Math.random()}`);
+      pipeline.zcard(key);
+      pipeline.pexpire(key, windowMs);
+      const results = await pipeline.exec();
+      if (!results) {
+        throw new Error('Redis pipeline returned null');
+      }
+      const countEntry = results[2];
+      if (!countEntry || countEntry[0]) {
+        throw countEntry?.[0] ?? new Error('Redis zcard failed');
+      }
+      const count = Number(countEntry[1]);
+      return count <= max;
+    } catch (error) {
+      logger.error('Rate limit Redis error', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      if (process.env['SELF_HEALING_ALLOW_DEGRADED'] === 'true') {
+        return true;
+      }
+      return false;
+    }
   }
 
   /**
@@ -149,13 +203,13 @@ export class SecurityUtils {
       );
     }
 
-    // Validate private key format
     const privateKey = process.env['GITHUB_PRIVATE_KEY'];
-    if (privateKey && !privateKey.includes('-----BEGIN RSA PRIVATE KEY-----')) {
-      throw new Error('Invalid GitHub private key format');
+    if (privateKey && !this.isValidPrivateKeyPem(privateKey)) {
+      throw new Error(
+        'Invalid GitHub private key format (expected PEM: RSA, PKCS#8, EC, or OpenSSH)'
+      );
     }
 
-    // Validate webhook secret length
     const webhookSecret = process.env['GITHUB_WEBHOOK_SECRET'];
     if (webhookSecret && webhookSecret.length < 16) {
       throw new Error(
@@ -165,12 +219,21 @@ export class SecurityUtils {
   }
 
   /**
+   * Accept RSA, PKCS#8, EC, and OpenSSH PEM private key formats.
+   */
+  static isValidPrivateKeyPem(privateKey: string): boolean {
+    const normalized = privateKey.includes('\\n')
+      ? privateKey.replace(/\\n/g, '\n')
+      : privateKey;
+    return this.PRIVATE_KEY_MARKERS.some(marker => normalized.includes(marker));
+  }
+
+  /**
    * Sanitize error messages to prevent information disclosure
    */
   static sanitizeError(error: Error): string {
     const message = error.message || 'Unknown error';
 
-    // Remove sensitive information from error messages
     const sanitized = message
       .replace(/password\s*=\s*[^\s]+/gi, 'password=***')
       .replace(/key\s*=\s*[^\s]+/gi, 'key=***')
@@ -195,4 +258,14 @@ export class SecurityUtils {
     hash.update(data + (salt || ''));
     return hash.digest('hex');
   }
+
+  static getDefaultConfig(): SecurityConfig {
+    return { ...this.DEFAULT_CONFIG };
+  }
+}
+
+export function allowDegradedMode(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  return env['SELF_HEALING_ALLOW_DEGRADED'] === 'true';
 }

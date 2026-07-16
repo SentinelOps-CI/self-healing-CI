@@ -1,192 +1,224 @@
-import express from 'express';
+import express, {
+  type Express,
+  type NextFunction,
+  type Request,
+  type Response,
+} from 'express';
+import type { Server } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import {
   AlertingService,
   createDefaultAlertingConfig,
-} from './services/alerting';
-import { getMetrics } from './services/metrics';
-import { logger } from './utils/logger';
+} from './services/alerting.js';
+import { getMetrics, getSLOComplianceReport } from './services/metrics.js';
+import { logger } from './utils/logger.js';
 
-const app = express();
-const PORT = process.env['METRICS_PORT'] || 9090;
+const PORT = Number.parseInt(process.env['METRICS_PORT'] || '9090', 10);
+const BIND_HOST =
+  process.env['METRICS_BIND_PUBLIC'] === 'true' ? '0.0.0.0' : '127.0.0.1';
 
-// Initialize alerting service
-const alertingService = new AlertingService(createDefaultAlertingConfig());
+function getMetricsAuthToken(): string | undefined {
+  const token = process.env['METRICS_AUTH_TOKEN']?.trim();
+  return token || undefined;
+}
 
-// Health check endpoint
-app.get('/health', (_req, res) => {
-  res.json({
-    status: 'healthy',
-    timestamp: new Date().toISOString(),
-    service: 'self-healing-ci-metrics',
-    version: '1.0.0',
-  });
-});
-
-// Readiness check endpoint
-app.get('/ready', (_req, res) => {
-  res.json({
-    status: 'ready',
-    timestamp: new Date().toISOString(),
-    service: 'self-healing-ci-metrics',
-    version: '1.0.0',
-  });
-});
-
-// Prometheus metrics endpoint
-app.get('/metrics', async (_req, res) => {
-  try {
-    const metrics = await getMetrics();
-    res.set('Content-Type', 'text/plain');
-    res.send(metrics);
-  } catch (error) {
-    logger.error('Failed to get metrics', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    res.status(500).json({
-      error: 'Failed to get metrics',
-      message: error instanceof Error ? error.message : String(error),
-    });
+function bearerMatches(header: string | undefined, expected: string): boolean {
+  if (!header || !header.startsWith('Bearer ')) {
+    return false;
   }
-});
-
-// Alert statistics endpoint
-app.get('/alerts/stats', (_req, res) => {
-  try {
-    const stats = alertingService.getAlertStatistics();
-    res.json(stats);
-  } catch (error) {
-    logger.error('Failed to get alert statistics', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    res.status(500).json({
-      error: 'Failed to get alert statistics',
-      message: error instanceof Error ? error.message : String(error),
-    });
+  const provided = header.slice('Bearer '.length).trim();
+  if (!provided || provided.length !== expected.length) {
+    return false;
   }
-});
-
-// Active alerts endpoint
-app.get('/alerts/active', (_req, res) => {
   try {
-    const alerts = alertingService.getActiveAlerts();
-    res.json(alerts);
-  } catch (error) {
-    logger.error('Failed to get active alerts', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    res.status(500).json({
-      error: 'Failed to get active alerts',
-      message: error instanceof Error ? error.message : String(error),
-    });
+    return timingSafeEqual(
+      Buffer.from(provided, 'utf8'),
+      Buffer.from(expected, 'utf8')
+    );
+  } catch {
+    return false;
   }
-});
+}
 
-// Acknowledge alert endpoint
-app.post('/alerts/:alertId/acknowledge', async (req, res) => {
-  try {
-    const { alertId } = req.params;
-    await alertingService.acknowledgeAlert(alertId);
-    res.json({ success: true, message: 'Alert acknowledged' });
-  } catch (error) {
-    logger.error('Failed to acknowledge alert', {
-      alertId: req.params.alertId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    res.status(500).json({
-      error: 'Failed to acknowledge alert',
-      message: error instanceof Error ? error.message : String(error),
-    });
+/**
+ * Require Authorization: Bearer ${METRICS_AUTH_TOKEN} on metrics/alert routes.
+ * Health and readiness stay open.
+ */
+export function requireMetricsAuth(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  const openPaths = new Set(['/health', '/ready']);
+  if (openPaths.has(req.path)) {
+    next();
+    return;
   }
-});
 
-// Resolve alert endpoint
-app.post('/alerts/:alertId/resolve', async (req, res) => {
-  try {
-    const { alertId } = req.params;
-    await alertingService.resolveAlert(alertId);
-    res.json({ success: true, message: 'Alert resolved' });
-  } catch (error) {
-    logger.error('Failed to resolve alert', {
-      alertId: req.params.alertId,
-      error: error instanceof Error ? error.message : String(error),
+  const expected = getMetricsAuthToken();
+  if (!expected) {
+    res.status(503).json({
+      error: 'Service Unavailable',
+      message: 'METRICS_AUTH_TOKEN is not configured',
     });
-    res.status(500).json({
-      error: 'Failed to resolve alert',
-      message: error instanceof Error ? error.message : String(error),
-    });
+    return;
   }
-});
 
-// Cleanup old alerts endpoint
-app.post('/alerts/cleanup', (req, res) => {
-  try {
-    const maxAgeMs = req.body.maxAgeMs || 7 * 24 * 60 * 60 * 1000; // 7 days default
-    alertingService.cleanupOldAlerts(maxAgeMs);
-    res.json({ success: true, message: 'Old alerts cleaned up' });
-  } catch (error) {
-    logger.error('Failed to cleanup old alerts', {
-      error: error instanceof Error ? error.message : String(error),
+  if (!bearerMatches(req.headers.authorization, expected)) {
+    res.status(401).json({
+      error: 'Unauthorized',
+      message: 'Missing or invalid Bearer token',
     });
-    res.status(500).json({
-      error: 'Failed to cleanup old alerts',
-      message: error instanceof Error ? error.message : String(error),
-    });
+    return;
   }
-});
 
-// SLO compliance endpoint
-app.get('/slo/:repository', (req, res) => {
-  try {
-    const { repository } = req.params;
-    // This would typically query metrics to calculate current SLO compliance
-    // For now, return a placeholder response
+  next();
+}
+
+function createMetricsApp(): Express {
+  const app = express();
+  const alertingService = new AlertingService(createDefaultAlertingConfig());
+
+  app.use(express.json({ limit: '32kb' }));
+  app.use(requireMetricsAuth);
+
+  app.get('/health', (_req, res) => {
     res.json({
-      repository,
-      slos: {
-        mttr: {
-          p95: '≤ 5min',
-          p99: '≤ 15min',
-          current: 'calculating...',
-          compliant: true,
-        },
-        diagnosis_accuracy: {
-          target: '≥ 95%',
-          current: 'calculating...',
-          compliant: true,
-        },
-        proof_success_rate: {
-          target: '≥ 95%',
-          current: 'calculating...',
-          compliant: true,
-        },
-        patch_success_rate: {
-          target: '≥ 90%',
-          current: 'calculating...',
-          compliant: true,
-        },
-      },
+      status: 'healthy',
       timestamp: new Date().toISOString(),
+      service: 'self-healing-ci-metrics',
+      version: '1.0.0',
     });
-  } catch (error) {
-    logger.error('Failed to get SLO compliance', {
-      repository: req.params.repository,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    res.status(500).json({
-      error: 'Failed to get SLO compliance',
-      message: error instanceof Error ? error.message : String(error),
-    });
-  }
-});
+  });
 
-// Error handling middleware
-app.use(
-  (
-    error: Error,
-    req: express.Request,
-    res: express.Response,
-    _next: express.NextFunction
-  ) => {
+  app.get('/ready', (_req, res) => {
+    res.json({
+      status: 'ready',
+      timestamp: new Date().toISOString(),
+      service: 'self-healing-ci-metrics',
+      version: '1.0.0',
+    });
+  });
+
+  app.get('/metrics', async (_req, res) => {
+    try {
+      const metrics = await getMetrics();
+      res.set('Content-Type', 'text/plain');
+      res.send(metrics);
+    } catch (error) {
+      logger.error('Failed to get metrics', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      res.status(500).json({
+        error: 'Failed to get metrics',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get('/alerts/stats', (_req, res) => {
+    try {
+      const stats = alertingService.getAlertStatistics();
+      res.json(stats);
+    } catch (error) {
+      logger.error('Failed to get alert statistics', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      res.status(500).json({
+        error: 'Failed to get alert statistics',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get('/alerts/active', (_req, res) => {
+    try {
+      const alerts = alertingService.getActiveAlerts();
+      res.json(alerts);
+    } catch (error) {
+      logger.error('Failed to get active alerts', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      res.status(500).json({
+        error: 'Failed to get active alerts',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/alerts/:alertId/acknowledge', async (req, res) => {
+    try {
+      const { alertId } = req.params;
+      await alertingService.acknowledgeAlert(alertId);
+      res.json({ success: true, message: 'Alert acknowledged' });
+    } catch (error) {
+      logger.error('Failed to acknowledge alert', {
+        alertId: req.params['alertId'],
+        error: error instanceof Error ? error.message : String(error),
+      });
+      res.status(500).json({
+        error: 'Failed to acknowledge alert',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/alerts/:alertId/resolve', async (req, res) => {
+    try {
+      const { alertId } = req.params;
+      await alertingService.resolveAlert(alertId);
+      res.json({ success: true, message: 'Alert resolved' });
+    } catch (error) {
+      logger.error('Failed to resolve alert', {
+        alertId: req.params['alertId'],
+        error: error instanceof Error ? error.message : String(error),
+      });
+      res.status(500).json({
+        error: 'Failed to resolve alert',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.post('/alerts/cleanup', (req, res) => {
+    try {
+      const body = req.body as { maxAgeMs?: number };
+      const maxAgeMs = body.maxAgeMs || 7 * 24 * 60 * 60 * 1000;
+      alertingService.cleanupOldAlerts(maxAgeMs);
+      res.json({ success: true, message: 'Old alerts cleaned up' });
+    } catch (error) {
+      logger.error('Failed to cleanup old alerts', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      res.status(500).json({
+        error: 'Failed to cleanup old alerts',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.get('/slo/:repository', (req, res) => {
+    try {
+      const repository = decodeURIComponent(req.params['repository'] || '');
+      if (!repository) {
+        res.status(400).json({ error: 'repository is required' });
+        return;
+      }
+      const report = getSLOComplianceReport(repository);
+      res.json(report);
+    } catch (error) {
+      logger.error('Failed to get SLO compliance', {
+        repository: req.params['repository'],
+        error: error instanceof Error ? error.message : String(error),
+      });
+      res.status(500).json({
+        error: 'Failed to get SLO compliance',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.use((error: Error, req: Request, res: Response, _next: NextFunction) => {
     logger.error('Unhandled error in metrics server', {
       error: error.message,
       stack: error.stack,
@@ -198,14 +230,31 @@ app.use(
       error: 'Internal server error',
       message: error.message,
     });
-  }
-);
+  });
 
-// Start the server
-export function startMetricsServer(): void {
-  app.listen(PORT, () => {
+  return app;
+}
+
+let metricsServer: Server | undefined;
+let metricsApp: Express | undefined;
+
+export function getMetricsApp(): Express {
+  if (!metricsApp) {
+    metricsApp = createMetricsApp();
+  }
+  return metricsApp;
+}
+
+/**
+ * Start the metrics HTTP server. Defaults to 127.0.0.1; set
+ * METRICS_BIND_PUBLIC=true to bind 0.0.0.0.
+ */
+export function startMetricsServer(): Server {
+  const app = getMetricsApp();
+  metricsServer = app.listen(PORT, BIND_HOST, () => {
     logger.info('Metrics server started', {
       port: PORT,
+      host: BIND_HOST,
       endpoints: [
         '/health',
         '/ready',
@@ -219,18 +268,30 @@ export function startMetricsServer(): void {
       ],
     });
   });
+  return metricsServer;
 }
 
-// Graceful shutdown
-process.on('SIGTERM', () => {
-  logger.info('Received SIGTERM, shutting down metrics server gracefully');
-  process.exit(0);
-});
+export async function stopMetricsServer(): Promise<void> {
+  const server = metricsServer;
+  metricsServer = undefined;
+  if (!server) {
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    server.close(err => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      resolve();
+    });
+  });
+  logger.info('Metrics server stopped');
+}
 
-process.on('SIGINT', () => {
-  logger.info('Received SIGINT, shutting down metrics server gracefully');
-  process.exit(0);
+/** @deprecated Use getMetricsApp(); kept for existing test imports. */
+export const app = new Proxy({} as Express, {
+  get(_target, prop, receiver) {
+    return Reflect.get(getMetricsApp(), prop, receiver);
+  },
 });
-
-// Export the app for testing
-export { app };

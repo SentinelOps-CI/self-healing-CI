@@ -4,6 +4,7 @@
   "description": "Differential fuzzing service for self-healing CI with cargo fuzz and JS Fuzzilli harnesses",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "type": "module",
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
@@ -13,30 +14,26 @@
     "lint:fix": "eslint src/**/*.ts --fix",
     "format": "prettier --write src/**/*.ts",
     "type-check": "tsc --noEmit",
-    "fuzz:rust": "cargo fuzz run",
-    "fuzz:js": "node src/fuzzilli-runner.js",
-    "clean": "rm -rf dist node_modules"
+    "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@types/node": "^20.0.0",
-    "axios": "^1.6.0",
-    "glob": "^10.3.0",
+    "@octokit/rest": "^20.0.2",
+    "@self-healing-ci/exec-safe": "workspace:*",
     "chalk": "^5.3.0",
-    "ora": "^8.0.0",
     "fs-extra": "^11.2.0",
-    "path": "^0.12.7"
+    "ora": "^8.0.0"
   },
   "devDependencies": {
-    "@types/jest": "^29.5.0",
-    "@types/glob": "^8.1.0",
     "@types/fs-extra": "^11.0.0",
-    "jest": "^29.7.0",
-    "ts-jest": "^29.1.0",
-    "typescript": "^5.3.0",
-    "prettier": "^3.1.0",
-    "eslint": "^8.57.0",
+    "@types/jest": "^29.5.0",
+    "@types/node": "^20.0.0",
     "@typescript-eslint/eslint-plugin": "^7.0.0",
-    "@typescript-eslint/parser": "^7.0.0"
+    "@typescript-eslint/parser": "^7.0.0",
+    "eslint": "^8.57.0",
+    "jest": "^29.7.0",
+    "prettier": "^3.1.0",
+    "ts-jest": "^29.1.0",
+    "typescript": "^5.3.0"
   },
   "keywords": [
     "fuzzing",
@@ -47,5 +44,8 @@
     "regression-testing"
   ],
   "author": "Self-Healing CI Team",
-  "license": "MIT"
+  "license": "MIT",
+  "engines": {
+    "node": "^20.0.0"
+  }
 }

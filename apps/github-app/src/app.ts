@@ -1,5 +1,12 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { Context, Probot } from 'probot';
+import Fastify, {
+  type FastifyInstance,
+  type FastifyReply,
+  type FastifyRequest,
+} from 'fastify';
+import { createNodeMiddleware, Probot, type Context } from 'probot';
+import { timingSafeEqual } from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
+import { SecurityMiddleware } from './middleware/security.js';
 import { DeduplicationService } from './services/deduplication.js';
 import { workflowNameMatchesAllowlist } from './services/self-healing-policy.js';
 import { TemporalClient } from './services/temporal.js';
@@ -13,11 +20,32 @@ interface ProcessEnv {
   [key: string]: string | undefined;
 }
 
+type IncomingWithBody = IncomingMessage & { body?: string | Buffer };
+
+function bearerMatches(header: string | undefined, expected: string): boolean {
+  if (!header || !header.startsWith('Bearer ')) {
+    return false;
+  }
+  const provided = header.slice('Bearer '.length).trim();
+  if (!provided || provided.length !== expected.length) {
+    return false;
+  }
+  try {
+    return timingSafeEqual(
+      Buffer.from(provided, 'utf8'),
+      Buffer.from(expected, 'utf8')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export class SelfHealingCIApp {
   private app: Probot;
   private server: FastifyInstance;
   private deduplicationService: DeduplicationService;
   private temporalService: TemporalClient;
+  private readonly webhooksPath = '/api/github/webhooks';
 
   constructor() {
     this.app = new Probot({
@@ -26,13 +54,46 @@ export class SelfHealingCIApp {
       secret: (process.env as ProcessEnv)['GITHUB_WEBHOOK_SECRET'] || '',
     });
 
-    // Get the server from probot
-    this.server = (this.app as any).server as FastifyInstance;
+    // Own Fastify 5 (>=5.7.2 clears GHSA-jx2c-rxcm-jvmq). Probot 13 embeds
+    // Express; do not cast Probot's server as Fastify.
+    this.server = Fastify({
+      logger: false,
+      trustProxy: true,
+      requestTimeout: 30_000,
+    });
+
     this.deduplicationService = new DeduplicationService();
     this.temporalService = new TemporalClient();
 
+    this.configureRawJsonParser();
+    SecurityMiddleware.register(this.server);
     this.setupEventHandlers();
     this.setupHealthEndpoints();
+    this.setupWebhookRoute();
+  }
+
+  /**
+   * Preserve raw JSON bytes for Probot HMAC verification while still parsing
+   * bodies for non-webhook routes.
+   */
+  private configureRawJsonParser(): void {
+    this.server.addContentTypeParser(
+      'application/json',
+      { parseAs: 'buffer' },
+      (
+        request: FastifyRequest,
+        body: Buffer,
+        done: (err: Error | null, body?: unknown) => void
+      ) => {
+        const raw = body.toString('utf8');
+        (request as FastifyRequest & { rawBody?: string }).rawBody = raw;
+        try {
+          done(null, raw.length === 0 ? {} : JSON.parse(raw));
+        } catch (error) {
+          done(error as Error, undefined);
+        }
+      }
+    );
   }
 
   /**
@@ -40,10 +101,21 @@ export class SelfHealingCIApp {
    */
   async initializeServices(): Promise<void> {
     await this.deduplicationService.initialize().catch(err => {
-      logger.warn('Deduplication initialize failed (continuing)', {
-        error: err instanceof Error ? err.message : String(err),
-      });
+      if (process.env['SELF_HEALING_ALLOW_DEGRADED'] === 'true') {
+        logger.warn('Deduplication initialize failed (degraded mode)', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } else {
+        logger.error(
+          'Deduplication initialize failed — Redis required in production',
+          {
+            error: err instanceof Error ? err.message : String(err),
+          }
+        );
+        throw err;
+      }
     });
+    SecurityMiddleware.setRedis(this.deduplicationService.getRedis());
     await this.temporalService.initialize().catch(err => {
       logger.warn('Temporal initialize failed (workflows unavailable)', {
         error: err instanceof Error ? err.message : String(err),
@@ -72,11 +144,11 @@ export class SelfHealingCIApp {
         logger.error('Error handling workflow_run event', {
           error: error instanceof Error ? error.message : 'Unknown error',
           repository: context.payload.repository?.full_name,
+          stack: error instanceof Error ? error.stack : undefined,
         });
       }
     });
 
-    // Handle installation events
     this.app.on(
       'installation.created',
       async (context: Context<'installation.created'>) => {
@@ -97,22 +169,42 @@ export class SelfHealingCIApp {
       }
     );
 
-    this.app.on(
-      'repository.created',
-      async (context: Context<'repository.created'>) => {
-        logger.info('Repository created', {
-          repository: context.payload.repository.full_name,
-          owner: context.payload.repository.owner.login,
-        });
-      }
-    );
-
     // Handle errors
     this.app.onError(async (error: Error) => {
       logger.error('Probot app error', {
         error: error.message,
         stack: error.stack,
       });
+    });
+  }
+
+  private setupWebhookRoute(): void {
+    const middleware = createNodeMiddleware(
+      () => {
+        // Handlers are already registered on `this.app`.
+      },
+      {
+        probot: this.app,
+        webhooksPath: this.webhooksPath,
+      }
+    );
+
+    this.server.all(this.webhooksPath, async (request, reply) => {
+      const rawBody =
+        (request as FastifyRequest & { rawBody?: string }).rawBody ??
+        (typeof request.body === 'string'
+          ? request.body
+          : JSON.stringify(request.body ?? {}));
+
+      const raw = request.raw as IncomingWithBody;
+      raw.body = rawBody;
+
+      reply.hijack();
+      await middleware(raw, reply.raw);
+    });
+
+    logger.info('Probot webhook middleware mounted', {
+      path: this.webhooksPath,
     });
   }
 
@@ -177,10 +269,24 @@ export class SelfHealingCIApp {
       }
     );
 
-    // Metrics endpoint
+    // Metrics endpoint — requires Bearer METRICS_AUTH_TOKEN
     this.server.get(
       '/metrics',
-      async (_request: FastifyRequest, reply: FastifyReply) => {
+      async (request: FastifyRequest, reply: FastifyReply) => {
+        const expected = process.env['METRICS_AUTH_TOKEN']?.trim();
+        if (!expected) {
+          return reply.status(503).send({
+            error: 'Service Unavailable',
+            message: 'METRICS_AUTH_TOKEN is not configured',
+          });
+        }
+        if (!bearerMatches(request.headers.authorization, expected)) {
+          return reply.status(401).send({
+            error: 'Unauthorized',
+            message: 'Missing or invalid Bearer token',
+          });
+        }
+
         try {
           const metrics = {
             timestamp: new Date().toISOString(),
@@ -269,9 +375,12 @@ export class SelfHealingCIApp {
         maxPerDay
       );
       if (!budgetOk) {
-        logger.info('Self-healing skipped: daily budget exceeded', {
-          repository: repository.full_name,
-        });
+        logger.info(
+          'Self-healing skipped: daily budget exceeded or Redis unavailable',
+          {
+            repository: repository.full_name,
+          }
+        );
         return;
       }
 
@@ -304,5 +413,9 @@ export class SelfHealingCIApp {
 
   public getServer(): FastifyInstance {
     return this.server;
+  }
+
+  public getDeduplicationService(): DeduplicationService {
+    return this.deduplicationService;
   }
 }

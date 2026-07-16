@@ -4,69 +4,83 @@ This document summarizes security-related behavior implemented in this repositor
 
 ## Overview
 
-The Self-Healing CI codebase includes several defensive layers: webhook authenticity, input handling, rate limiting concepts, and operational scripts. It does **not** replace a full organizational security program, penetration testing, or production hardening checklist for your environment.
+Self-Healing CI includes defensive layers for webhook authenticity, input handling, rate limiting, cost budgets, patch path policy, and control-plane auth. It does **not** replace organizational security programs or production hardening for your environment.
 
 ## Implemented features
 
+### Control-plane authentication
+
+- Worker metrics/alert routes require `Authorization: Bearer ${METRICS_AUTH_TOKEN}`.
+- Default bind is `127.0.0.1`; set `METRICS_BIND_PUBLIC=true` only when intentionally exposing metrics.
+- Health/readiness may stay open for probes.
+
+### Webhook validation
+
+GitHub webhooks are verified via Probot’s raw-body HMAC using `GITHUB_WEBHOOK_SECRET`. Do not re-introduce duplicate HMAC-over-`JSON.stringify(body)` paths.
+
 ### Input validation and sanitization
 
-`SecurityUtils` in the GitHub App (`apps/github-app/src/utils/security.ts`) provides:
+`SecurityUtils` in the GitHub App (`apps/github-app/src/utils/security.ts`) provides sanitization helpers and Redis-backed rate limiting. Register the middleware on the Probot/Fastify server in production.
 
-- Sanitization for suspicious patterns (scripts, common injection idioms, control characters via filtering).
-- Helpers used where untrusted strings are processed.
+### Fail-closed budgets and rate limits
 
-Example (import path from another package may differ; use the app source as reference):
+- Daily healing budget (`SELF_HEALING_MAX_RUNS_PER_DAY`) and deduplication require Redis.
+- If Redis is unavailable and `SELF_HEALING_ALLOW_DEGRADED !== 'true'`, **deny** new healing runs.
+- Never enable degraded mode in production.
 
-```typescript
-import { SecurityUtils } from './utils/security.js';
+### Patch path policy
 
-const sanitizedInput = SecurityUtils.validateAndSanitizeInput(userInput);
-```
+Healing diffs reject path traversal, absolute paths, `.git/`, workflow files, secrets, `.env*`, and credential globs by default. Extra deny/allow globs: `SELF_HEALING_PATCH_DENY_GLOBS`, `SELF_HEALING_PATCH_ALLOW_GLOBS` (JSON arrays). Violations fail closed.
 
-### Security-related HTTP behavior
+### Shell safety
 
-Where the Fastify/Probot stack applies them, responses can include standard security headers and CORS restrictions derived from configuration. See application bootstrap in `apps/github-app` for what is actually wired.
+Untrusted or path-like inputs use `execFile` / argv arrays only (`@self-healing-ci/exec-safe`). Applies to git checkout (fuzzing), cosign (attestation), local test commands, and Lean checks. Prefer container isolation for production test execution.
 
-### Rate limiting
+### Cost abuse controls
 
-Rate limiting is configurable in spirit (`config/security.example.json`); ensure your deployment connects any limiter to real storage and thresholds for production.
+Hard caps (fail-closed when exceeded):
 
-### GitHub webhook validation
+| Variable                               | Default  | Purpose                                |
+| -------------------------------------- | -------- | -------------------------------------- |
+| `SELF_HEALING_MAX_LOG_CHARS`           | `100000` | Truncate collected CI logs             |
+| `SELF_HEALING_MAX_FAILED_JOB_LOGS`     | `5`      | Cap failed-job zip downloads           |
+| `SELF_HEALING_MAX_CLAUDE_TOKENS`       | `8192`   | Cap per Claude call                    |
+| `SELF_HEALING_MAX_COST_TOKENS_PER_RUN` | `50000`  | Cap tokens per workflow diagnosis path |
 
-Webhooks should be verified with the shared secret:
+Optional cheaper triage: `SELF_HEALING_TRIAGE_FIRST` + `SELF_HEALING_TRIAGE_MODEL`.
 
-```typescript
-const isValid = SecurityUtils.validateGitHubWebhook(
-  payload,
-  signature,
-  webhookSecret
-);
-```
+### Attestation and supply chain
+
+When `SELF_HEALING_ATTESTATION=true`, the worker generates SLSA provenance, cosign-signs via `execFile`, verifies, and stores with explicit `ATTESTATION_STORE=local|oci|opa` (no silent “OPA registry” disk fallback). Missing cosign configuration blocks merge (fail closed).
+
+### Lean proofs
+
+`sorry` / `admit` do not count as success unless `LEAN_ALLOW_SORRY=true` (dev only). Empty proof sets are `skipped`, never vacuous pass. Auto-merge requires proofs `passed`, or `skipped` only when `SELF_HEALING_REQUIRE_PROOFS=false`.
 
 ### Environment and secrets
 
 - Use `.env` locally (never commit it). Start from [.env.example](../../.env.example).
-- The custom audit script [`scripts/security-audit.js`](../../scripts/security-audit.js) checks common issues (dependencies, `.env` tracking, placeholder env files, etc.). Run `pnpm security:audit` from the repository root.
-
-### Error handling
-
-Prefer generic messages to clients and detailed structured logs server-side. Redact secrets in logs where Claude and GitHub clients already apply redaction helpers.
+- Accept PKCS#8 / modern PEM formats for `GITHUB_PRIVATE_KEY`.
+- Run `pnpm security:audit` from the repository root; CI blocks on high/critical `pnpm audit` findings (allowlist only via documented `.pnpm-audit-ignore`).
+- Residual allowlisted CVEs are documented in `.pnpm-audit-ignore` (primarily dev/tooling). Runtime Temporal gRPC/protobuf and Fastify 5 GHSAs were cleared via SDK/Fastify bumps + overrides. Prefer `NODE_EXTRA_CA_CERTS` over disabling TLS when the audit gate cannot reach the npm registry.
 
 ## Configuration
 
-Example security-related JSON lives at [`config/security.example.json`](../../config/security.example.json). Copy or merge patterns into your deployment configuration as appropriate; not every field may be read by the current server code—verify against `apps/github-app` before assuming a key takes effect.
+Example security-related JSON: [`config/security.example.json`](../../config/security.example.json). Verify keys against `apps/github-app` before assuming effect.
 
 ### Environment variables (security-relevant)
 
-See [.env.example](../../.env.example) for the canonical list. Minimum for GitHub integration:
+See [.env.example](../../.env.example). Minimum for GitHub integration:
 
 ```bash
 GITHUB_APP_ID=
 GITHUB_PRIVATE_KEY=
 GITHUB_WEBHOOK_SECRET=
+REDIS_URL=redis://:password@127.0.0.1:6379
+METRICS_AUTH_TOKEN=
+SELF_HEALING_ALLOW_DEGRADED=false
+SELF_HEALING_AUTO_MERGE=false
 ```
-
-Optional HTTPS and operational keys are documented in `.env.example` where applicable.
 
 ## Security audit (repository scripts)
 
@@ -76,23 +90,25 @@ pnpm audit
 pnpm security:check
 ```
 
-The audit script prints ASCII status lines (`[PASS]`, `[WARN]`, `[FAIL]`) and exits non-zero on critical findings.
-
 ## Best practices
 
 1. Never commit secrets; rotate GitHub App keys and webhook secrets if exposed.
-2. Run `pnpm audit` regularly and upgrade transitive dependencies deliberately.
-3. Restrict network access to the GitHub App and worker in production (firewall, private Temporal, Redis auth).
+2. Run `pnpm audit` regularly; treat high/critical as merge blockers.
+3. Restrict network access to the GitHub App and worker (firewall, private Temporal, Redis auth).
 4. Use least privilege for GitHub App permissions and installation scope.
+5. Keep peripheral gates off until tooling and keys are configured; they fail closed when enabled.
 
 ## Threat model (short)
 
-| Concern                        | Mitigation in repo                                                        |
-| ------------------------------ | ------------------------------------------------------------------------- |
-| Forged webhooks                | HMAC validation with `GITHUB_WEBHOOK_SECRET`                              |
-| Injection via webhook payloads | Validation/sanitization utilities; prefer strict schemas on new endpoints |
-| Dependency vulnerabilities     | `pnpm audit`, CI informational audit step                                 |
-| Leaked `.env`                  | `.gitignore`, security-audit script checks                                |
+| Concern                        | Mitigation in repo                       |
+| ------------------------------ | ---------------------------------------- |
+| Forged webhooks                | Probot HMAC with `GITHUB_WEBHOOK_SECRET` |
+| Unauthenticated metrics mutate | Bearer `METRICS_AUTH_TOKEN`              |
+| Shell injection via paths      | `execFile` / argv allowlists             |
+| Malicious patch paths          | Path policy deny-lists                   |
+| Cost blow-up / Redis outage    | Fail-closed budget + log/token caps      |
+| Vacuous proof success          | Tri-state proofs; no-sorry Lean          |
+| Dependency vulnerabilities     | Blocking `pnpm audit` in CI              |
 
 ## Incident response
 
@@ -100,12 +116,12 @@ For **reporting vulnerabilities in this open-source project**, follow [SECURITY.
 
 ## Compliance language
 
-References to SOC 2, GDPR, or other frameworks in marketing-style text are **aspirational** unless your deployment independently attests to them. This repository provides tooling hooks, not a certified compliance package.
+References to SOC 2, GDPR, or other frameworks are **aspirational** unless your deployment independently attests to them.
 
 ## References
 
 - [OWASP Top 10](https://owasp.org/www-project-top-ten/)
 - [GitHub: Securing webhooks](https://docs.github.com/en/webhooks/using-webhooks/securing-your-webhooks)
-- [MDN: Content Security Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/CSP)
+- [SLSA](https://slsa.dev/)
 
-Last reviewed: April 2026.
+Last reviewed: July 2026.
