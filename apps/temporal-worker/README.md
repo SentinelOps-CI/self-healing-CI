@@ -21,6 +21,8 @@ CI builds these before typechecking the worker (see [.github/workflows/ci.yml](.
 pnpm --filter @self-healing-ci/temporal-worker run build
 pnpm --filter @self-healing-ci/temporal-worker run dev
 pnpm --filter @self-healing-ci/temporal-worker test
+# Opt-in Temporal WorkflowEnvironment suite (CI sets this after installing Temporal CLI):
+# SELF_HEALING_RUN_TEMPORAL_TESTS=true pnpm --filter @self-healing-ci/temporal-worker test -- self-healing-workflow.temporal.test.ts
 pnpm --filter @self-healing-ci/temporal-worker run lint
 pnpm --filter @self-healing-ci/temporal-worker run type-check
 ```
@@ -60,7 +62,7 @@ When started (see worker entrypoint and `metrics-server.ts`), the process can ex
 - `GET /ready` — readiness JSON
 - `GET /metrics` — Prometheus text
 - `GET /alerts/stats`, `GET /alerts/active` — alerting helpers
-- Additional routes for alert ack/resolve/cleanup and `GET /slo/:repository` (placeholder SLO payload unless wired to real metrics)
+- Additional routes for alert ack/resolve/cleanup and `GET /slo/:repository` (computed from Prometheus gauges/counters; `dataAvailable` is false until samples exist)
 
 Bind port via `METRICS_PORT`.
 

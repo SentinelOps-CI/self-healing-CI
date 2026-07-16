@@ -5,7 +5,16 @@ export default {
   extensionsToTreatAsEsm: ['.ts'],
   moduleNameMapper: {
     '^(\\.{1,2}/.*)\\.js$': '$1',
+    '^@self-healing-ci/exec-safe$':
+      '<rootDir>/../../packages/exec-safe/src/index.ts',
+    '^@self-healing-ci/static-analysis$':
+      '<rootDir>/../../services/static-analysis/src/index.ts',
+    '^@self-healing-ci/fuzzing$':
+      '<rootDir>/../../services/fuzzing/src/index.ts',
+    '^@self-healing-ci/attestation$':
+      '<rootDir>/../../services/attestation/src/index.ts',
   },
+  transformIgnorePatterns: ['node_modules/(?!(@self-healing-ci)/)'],
   transform: {
     '^.+\\.tsx?$': [
       'ts-jest',
