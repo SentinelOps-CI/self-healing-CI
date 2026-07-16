@@ -10,6 +10,8 @@ const ENV_KEYS = [
   'FREESTYLE_API_URL',
   'FREESTYLE_API_KEY',
   'SELF_HEALING_TEST_WORKDIR',
+  'SELF_HEALING_TEST_COMMAND',
+  'SELF_HEALING_SKIP_GIT_SYNC',
 ] as const;
 
 describe('test-execution', () => {
@@ -67,14 +69,32 @@ describe('test-execution', () => {
 
   it('runs a local shell command when mode is local', async () => {
     process.env['SELF_HEALING_TEST_EXECUTION_MODE'] = 'local';
+    process.env['SELF_HEALING_SKIP_GIT_SYNC'] = 'true';
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shci-test-'));
     process.env['SELF_HEALING_TEST_WORKDIR'] = dir;
+    delete process.env['SELF_HEALING_TEST_COMMAND'];
 
     const r = await executeTests({
       ...baseParams,
-      testCommand: process.platform === 'win32' ? 'cmd /c echo ok' : 'echo ok',
+      // Prefer exit-code success; avoid fragile stdout quoting on Windows.
+      testCommand: '["node","-e","process.exit(0)"]',
+      timeoutMs: 15_000,
     });
     expect(r.success).toBe(true);
-    expect(r.output?.trim()).toMatch(/ok/i);
+    expect(r.error).toBeUndefined();
+  }, 20_000);
+  it('rejects local shell metacharacters', async () => {
+    process.env['SELF_HEALING_TEST_EXECUTION_MODE'] = 'local';
+    process.env['SELF_HEALING_SKIP_GIT_SYNC'] = 'true';
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shci-test-'));
+    process.env['SELF_HEALING_TEST_WORKDIR'] = dir;
+    delete process.env['SELF_HEALING_TEST_COMMAND'];
+
+    const r = await executeTests({
+      ...baseParams,
+      testCommand: 'pnpm test; rm -rf /',
+    });
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/metacharacter|allowlisted/i);
   });
 });
