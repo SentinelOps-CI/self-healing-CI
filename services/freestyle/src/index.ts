@@ -1,4 +1,7 @@
-export { FreestyleClient } from './freestyle-client.js';
+export {
+  FreestyleClient,
+  evaluateDeterministicRetrySuccess,
+} from './freestyle-client.js';
 export {
   DEFAULT_TEST_SUITES,
   FLAKINESS_PATTERNS,
