@@ -30,6 +30,8 @@ export interface ClaudeInvocationOptions {
   stream?: boolean;
   retryAttempts?: number;
   timeoutMs?: number;
+  /** Override default model (e.g. cheaper triage model). */
+  model?: string;
 }
 
 export interface ClaudeInvocationResult {
@@ -139,8 +141,9 @@ export class ClaudeClient {
           maxRetries: retryAttempts,
         });
 
+        const model = options.model || 'claude-3-5-haiku-20241022';
         const response = await this.client.messages.create({
-          model: 'claude-3-5-haiku-20241022',
+          model,
           max_tokens: maxTokens,
           temperature,
           system: systemPrompt,
@@ -152,7 +155,8 @@ export class ClaudeClient {
           response,
           invocationId,
           startTime,
-          retryCount
+          retryCount,
+          model
         );
       } catch (error) {
         lastError = error as Error;
@@ -203,10 +207,13 @@ export class ClaudeClient {
     response: any,
     invocationId: string,
     startTime: number,
-    retryCount: number
+    retryCount: number,
+    model: string = 'claude-3-5-haiku-20241022'
   ): ClaudeInvocationResult {
     const content = response.content[0]?.text || '';
-    const tokensUsed = response.usage?.output_tokens || 0;
+    const tokensUsed =
+      (response.usage?.input_tokens || 0) +
+      (response.usage?.output_tokens || 0);
     const duration = Date.now() - startTime;
 
     const parsedResponse = this.parseClaudeResponse(content);
@@ -214,6 +221,7 @@ export class ClaudeClient {
     logger.info('Claude non-streaming response completed', {
       invocationId,
       tokensUsed,
+      model,
       responseLength: content.length,
       duration,
     });
@@ -221,7 +229,7 @@ export class ClaudeClient {
     return {
       response: parsedResponse,
       tokensUsed,
-      model: 'claude-3-5-haiku-20241022',
+      model,
       duration,
       retryCount,
     };
