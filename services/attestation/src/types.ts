@@ -1,30 +1,54 @@
+/** in-toto Statement/v1 + SLSA provenance v1 predicate */
+export const IN_TOTO_STATEMENT_TYPE =
+  'https://in-toto.io/Statement/v1' as const;
+export const SLSA_PROVENANCE_PREDICATE_TYPE =
+  'https://slsa.dev/provenance/v1' as const;
+
+export interface ResourceDescriptor {
+  uri: string;
+  digest: Record<string, string>;
+  name?: string;
+  downloadLocation?: string;
+  mediaType?: string;
+}
+
+export interface SLSASubject {
+  name: string;
+  digest: Record<string, string>;
+}
+
+export interface SLSABuildDefinition {
+  buildType: string;
+  externalParameters: Record<string, unknown>;
+  internalParameters?: Record<string, unknown>;
+  resolvedDependencies?: ResourceDescriptor[];
+}
+
+export interface SLSARunDetails {
+  builder: {
+    id: string;
+    version?: Record<string, string>;
+    builderDependencies?: ResourceDescriptor[];
+  };
+  metadata?: {
+    invocationId?: string;
+    startedOn?: string;
+    finishedOn?: string;
+  };
+  byproducts?: ResourceDescriptor[];
+}
+
+/**
+ * SLSA v1 provenance as an in-toto Statement.
+ * @see https://slsa.dev/spec/v1.0/provenance
+ */
 export interface SLSAProvenance {
-  version: string;
-  predicateType: string;
+  _type: typeof IN_TOTO_STATEMENT_TYPE;
+  subject: SLSASubject[];
+  predicateType: typeof SLSA_PROVENANCE_PREDICATE_TYPE;
   predicate: {
-    buildDefinition: {
-      buildType: string;
-      externalParameters: Record<string, any>;
-      internalParameters: Record<string, any>;
-      resolvedDependencies: Array<{
-        uri: string;
-        digest: Record<string, string>;
-      }>;
-    };
-    runDetails: {
-      builder: {
-        id: string;
-      };
-      metadata: {
-        invocationId: string;
-        startedOn: string;
-        finishedOn: string;
-      };
-      byproducts: Array<{
-        uri: string;
-        digest: Record<string, string>;
-      }>;
-    };
+    buildDefinition: SLSABuildDefinition;
+    runDetails: SLSARunDetails;
   };
 }
 
@@ -36,10 +60,21 @@ export interface CosignSignature {
   timestamp: string;
 }
 
+export type AttestationStoreMode = 'local' | 'oci' | 'opa';
+
+export interface AttestationStoreResult {
+  mode: AttestationStoreMode;
+  /** Local filesystem path when mode is local */
+  path?: string;
+  /** Remote location / response URL when mode is oci or opa */
+  location?: string;
+}
+
 export interface AttestationResult {
   success: boolean;
   slsaProvenance: SLSAProvenance;
   cosignSignature: CosignSignature;
+  store: AttestationStoreResult;
   metadata: {
     repository: string;
     commit: string;
@@ -53,7 +88,7 @@ export interface AttestationResult {
     digest: Record<string, string>;
     attestations: Array<{
       type: string;
-      data: any;
+      data: unknown;
     }>;
   }>;
   verification: {
@@ -70,10 +105,19 @@ export interface AttestationConfig {
   buildType: string;
   cosignKeyPath: string;
   cosignPassword: string;
-  registryUrl: string;
   policyPath: string;
   attestationTypes: string[];
   verificationEnabled: boolean;
+  /**
+   * Explicit store mode. Prefer env via resolveAttestationStore().
+   * local = disk only; oci/opa require registryUrl (+ auth).
+   */
+  storeMode?: AttestationStoreMode;
+  /** Required for oci and opa modes (ATTESTATION_REGISTRY_URL). */
+  registryUrl?: string;
+  registryToken?: string;
+  registryUsername?: string;
+  registryPassword?: string;
 }
 
 export interface BuildInfo {
@@ -82,20 +126,14 @@ export interface BuildInfo {
   branch: string;
   buildId: string;
   buildType: string;
-  externalParameters: Record<string, any>;
-  internalParameters: Record<string, any>;
-  dependencies: Array<{
-    uri: string;
-    digest: Record<string, string>;
-  }>;
+  externalParameters: Record<string, unknown>;
+  internalParameters: Record<string, unknown>;
+  dependencies: ResourceDescriptor[];
   artifacts: Array<{
     uri: string;
     digest: Record<string, string>;
   }>;
-  byproducts: Array<{
-    uri: string;
-    digest: Record<string, string>;
-  }>;
+  byproducts: ResourceDescriptor[];
 }
 
 export interface AttestationOptions {
@@ -103,6 +141,15 @@ export interface AttestationOptions {
   config: AttestationConfig;
   outputPath: string;
   verifyOnly: boolean;
+  /** Optional clock for deterministic tests */
+  now?: () => Date;
+  /** Injected fetch for remote store modes */
+  fetchImpl?: typeof fetch;
+  /** Injected cosign runner (defaults to execFileAsync) */
+  execCosign?: (
+    args: readonly string[],
+    env: NodeJS.ProcessEnv
+  ) => Promise<{ stdout: string; stderr: string }>;
 }
 
 export interface VerificationResult {
@@ -126,7 +173,7 @@ export interface PolicyRule {
   conditions: Array<{
     field: string;
     operator: 'equals' | 'contains' | 'regex' | 'in';
-    value: any;
+    value: unknown;
   }>;
   message: string;
 }
@@ -141,4 +188,15 @@ export interface AttestationPolicy {
     createdBy: string;
     createdAt: string;
   };
-} 
+}
+
+export interface StoredAttestationDocument {
+  slsaProvenance: SLSAProvenance;
+  cosignSignature: CosignSignature;
+  metadata: {
+    repository: string;
+    commit: string;
+    timestamp: string;
+    buildId?: string;
+  };
+}
