@@ -21,14 +21,14 @@
 
 ## At a glance
 
-|                   |                                                                                   |
-| :---------------- | :-------------------------------------------------------------------------------- |
-| **Trigger**       | Failed GitHub Actions workflow runs (with allowlists, deduplication, and budgets) |
-| **Orchestration** | [Temporal](https://temporal.io/) — durable workflows and retries                  |
-| **AI**            | Anthropic Claude for structured diagnosis                                         |
-| **Patching**      | Unified diffs on a branch / PR, or Morph HTTP when configured                     |
-| **Verification**  | Tests (HTTP, Docker Freestyle, or local shell) · optional Lean proofs             |
-| **State**         | Redis for dedup and workflow state when `REDIS_URL` is set                        |
+|                   |                                                                                    |
+| :---------------- | :--------------------------------------------------------------------------------- |
+| **Trigger**       | Failed GitHub Actions workflow runs (with allowlists, deduplication, and budgets)  |
+| **Orchestration** | [Temporal](https://temporal.io/) — durable workflows and retries                   |
+| **AI**            | Anthropic Claude for structured diagnosis (optional cheap triage first-pass)       |
+| **Patching**      | Unified diffs on a branch / PR, or Morph (`MorphClient`) when configured           |
+| **Verification**  | Tests on healing tip · optional Lean proofs · optional static / fuzz / attestation |
+| **State**         | Redis required for production budget/dedup (fail-closed unless degraded opt-in)    |
 
 ---
 
@@ -62,7 +62,7 @@ From here you can go deeper: [full architecture](docs/architecture/system.md), [
 | **Node.js**  | 20+                                                                                                                          |
 | **pnpm**     | 8+ (see [`package.json`](package.json) `packageManager`)                                                                     |
 | **Temporal** | Server reachable from the worker ([CLI dev server](https://docs.temporal.io/cli#start-a-local-development-server) or hosted) |
-| **Redis**    | Recommended; optional with degraded dedup/state                                                                              |
+| **Redis**    | Required in production for budget/dedup (fail-closed). Local may set `SELF_HEALING_ALLOW_DEGRADED=true`                      |
 | **Docker**   | Optional — for `SELF_HEALING_TEST_EXECUTION_MODE=docker` and Freestyle bind mounts                                           |
 
 ### Redis in one command
@@ -123,23 +123,35 @@ Copy [.env.example](.env.example) to `.env` and fill values. Grouped for scannin
 | `PATCH_BACKEND`                                                           | `github` (default) or `morph`                                                                    |
 | `MORPH_API_URL`, `MORPH_API_KEY`                                          | Morph HTTP when `PATCH_BACKEND=morph`                                                            |
 
-### Tests and proofs
+### Tests, proofs, and optional gates
 
-| Variable                                                                                 | Role                                               |
-| ---------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| `SELF_HEALING_TEST_EXECUTION_MODE`                                                       | `http` · `docker` · `local` · `auto` · `disabled`  |
-| `SELF_HEALING_TEST_COMMAND`, `SELF_HEALING_TEST_TIMEOUT_MS`, `SELF_HEALING_TEST_WORKDIR` | Command, timeout, checkout path                    |
-| `FREESTYLE_USE_DOCKER`, `FREESTYLE_HOST_WORKSPACE`, `FREESTYLE_DOCKER_*`                 | Docker test backend (`@self-healing-ci/freestyle`) |
-| `FREESTYLE_API_URL`, `FREESTYLE_API_KEY`                                                 | Remote Freestyle API (`POST /v1/test-runs`)        |
-| `LEAN_PROOFS_EXECUTION_MODE`, `LEAN_LOCAL_WORKSPACE`, `LEAN_LOCAL_TIMEOUT_MS`            | Lean: HTTP, local package, or `auto`               |
-| `LEAN_API_URL`, `LEAN_API_KEY`                                                           | Remote Lean API (`POST /v1/proofs/validate`)       |
+| Variable                                                                                 | Role                                                          |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `SELF_HEALING_TEST_EXECUTION_MODE`                                                       | `http` · `docker` · `local` · `auto` · `disabled`             |
+| `SELF_HEALING_TEST_COMMAND`, `SELF_HEALING_TEST_TIMEOUT_MS`, `SELF_HEALING_TEST_WORKDIR` | Command, timeout, checkout path                               |
+| `FREESTYLE_USE_DOCKER`, `FREESTYLE_HOST_WORKSPACE`, `FREESTYLE_DOCKER_*`                 | Docker test backend (`@self-healing-ci/freestyle`)            |
+| `FREESTYLE_API_URL`, `FREESTYLE_API_KEY`                                                 | Remote Freestyle API (`POST /v1/test-runs`)                   |
+| `LEAN_PROOFS_EXECUTION_MODE`, `LEAN_LOCAL_WORKSPACE`, `LEAN_LOCAL_TIMEOUT_MS`            | Lean: HTTP, local package, or `auto`                          |
+| `LEAN_API_URL`, `LEAN_API_KEY`, `LEAN_ALLOW_SORRY`                                       | Remote Lean API; sorry only if explicitly allowed             |
+| `SELF_HEALING_REQUIRE_PROOFS`                                                            | Block merge when proofs skipped (default: on if Lean enabled) |
+| `SELF_HEALING_STATIC_ANALYSIS`                                                           | Optional gate (default off); block on high+ findings          |
+| `SELF_HEALING_FUZZ`                                                                      | Optional time-boxed differential fuzz (default off)           |
+| `SELF_HEALING_ATTESTATION`                                                               | Optional SLSA/cosign attestation (default off)                |
+
+### Cost controls
+
+| Variable                                                                              | Role                                     |
+| ------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `SELF_HEALING_MAX_LOG_CHARS`, `SELF_HEALING_MAX_FAILED_JOB_LOGS`                      | Cap log collection                       |
+| `SELF_HEALING_MAX_CLAUDE_TOKENS`, `SELF_HEALING_MAX_COST_TOKENS_PER_RUN`              | Cap Claude spend (fail-closed)           |
+| `SELF_HEALING_TRIAGE_FIRST`, `SELF_HEALING_TRIAGE_MODEL`, `SELF_HEALING_CLAUDE_MODEL` | Optional cheaper triage / model override |
 
 ### Observability
 
-| Variable                                             | Role                                               |
-| ---------------------------------------------------- | -------------------------------------------------- |
-| `CLOUDEVENTS_INGEST_URL`, `CLOUDEVENTS_INGEST_TOKEN` | Optional CloudEvents HTTP ingest                   |
-| `METRICS_PORT`, `JAEGER_ENDPOINT`, `LOG_LEVEL`       | Metrics server and tracing hooks (see worker docs) |
+| Variable                                                             | Role                                                            |
+| -------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `CLOUDEVENTS_INGEST_URL`, `CLOUDEVENTS_INGEST_TOKEN`                 | Optional CloudEvents HTTP ingest (`delivered` vs `logged-only`) |
+| `METRICS_PORT`, `METRICS_AUTH_TOKEN`, `JAEGER_ENDPOINT`, `LOG_LEVEL` | Metrics (auth required), tracing, logs                          |
 
 ---
 
@@ -151,15 +163,15 @@ apps/
   temporal-worker/      Workflows, activities, metrics HTTP server
 services/
   claude/               Claude client and failure types
-  morph/                Patch validation and Morph-oriented helpers
+  morph/                MorphClient (validate + apply)
   freestyle/            Docker / HTTP test execution
-  lean/                 Proof validation (local or HTTP)
-  static-analysis/      Lint / analysis helpers
-  fuzzing/              Fuzzing scaffolding
-  attestation/          Attestation-oriented code
+  lean/                 Proof validation (local or HTTP; no-sorry by default)
+  static-analysis/      ESLint / Clippy / Ruff / Semgrep (optional workflow gate)
+  fuzzing/              Differential cargo-fuzz / Fuzzilli (optional gate)
+  attestation/          SLSA + cosign; store local|oci|opa (optional gate)
 docs/                   Architecture and security write-ups
 scripts/                e.g. security-audit.js
-docker-compose.yml      Local Redis (default)
+docker-compose.yml      Local Redis (auth + loopback)
 ```
 
 ---
