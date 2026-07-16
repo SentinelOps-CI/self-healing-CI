@@ -1,10 +1,18 @@
 # Local dependencies for self-healing CI (Redis). Start Temporal separately — see README.
+# Redis requires a password (REDIS_PASSWORD). Bind is loopback-only by default.
 services:
   redis:
     image: redis:7-alpine
     ports:
-      - '6379:6379'
-    command: ['redis-server', '--appendonly', 'yes']
+      - '127.0.0.1:6379:6379'
+    command:
+      - redis-server
+      - --appendonly
+      - 'yes'
+      - --requirepass
+      - ${REDIS_PASSWORD:?Set REDIS_PASSWORD in the environment or .env}
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in the environment or .env}
     volumes:
       - redis-data:/data
 
