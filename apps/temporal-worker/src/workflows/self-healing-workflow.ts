@@ -1,5 +1,6 @@
 import { log, proxyActivities, workflowInfo } from '@temporalio/workflow';
 import type * as activities from '../activities/index.js';
+import { evaluateMergeGate, resolveHealingHeadSha } from './merge-decision.js';
 
 // Define workflow state enum
 export enum WorkflowState {
@@ -43,6 +44,8 @@ export interface WorkflowStateData {
   error?: string;
 }
 
+export type ProofStatus = 'passed' | 'failed' | 'skipped';
+
 // Define workflow result interface
 export interface WorkflowResult {
   success: boolean;
@@ -50,7 +53,11 @@ export interface WorkflowResult {
   rootCause?: RootCause;
   patchApplied?: boolean;
   testsPassed?: boolean;
+  /** @deprecated Prefer proofStatus — true only when proofs passed. */
   proofsValidated?: boolean;
+  proofStatus?: ProofStatus;
+  /** Peripheral gates (static / fuzz / attestation); true when all enabled gates passed or were skipped. */
+  peripheralGatesPassed?: boolean;
   merged?: boolean;
   error?: string;
   duration: number;
@@ -64,22 +71,47 @@ const retryPolicy = {
   backoffCoefficient: 2,
 };
 
+/** Cap Temporal retries on LLM diagnosis to limit Anthropic spend (RISK-001/004). */
+const diagnoseRetryPolicy = {
+  initialInterval: '2s' as const,
+  maximumInterval: '30s' as const,
+  maximumAttempts: 2,
+  backoffCoefficient: 2,
+};
+
 const { collectFailureData } = proxyActivities<typeof activities>({
   startToCloseTimeout: '15 minutes',
   retry: retryPolicy,
 });
 
+const { diagnoseFailure } = proxyActivities<typeof activities>({
+  startToCloseTimeout: '5 minutes',
+  retry: diagnoseRetryPolicy,
+});
+
 const {
-  diagnoseFailure,
   applyPatch,
   runTests,
+  runStaticAnalysis,
   validateProofs,
+  generateAttestation,
   mergeChanges,
   emitCloudEvent,
   updateWorkflowStatus,
 } = proxyActivities<typeof activities>({
   startToCloseTimeout: '5 minutes',
   retry: retryPolicy,
+});
+
+/** Fuzzing can be time-boxed longer than other gates. */
+const { runFuzzing } = proxyActivities<typeof activities>({
+  startToCloseTimeout: '15 minutes',
+  retry: {
+    initialInterval: '2s' as const,
+    maximumInterval: '1m' as const,
+    maximumAttempts: 2,
+    backoffCoefficient: 2,
+  },
 });
 
 /**
@@ -90,7 +122,6 @@ export async function SelfHealingWorkflow(
 ): Promise<WorkflowResult> {
   const startTime = Date.now();
   const workflowId = workflowInfo().workflowId;
-  const healingBranch = `self-healing-ci/${input.workflowRunId}-${input.headSha.substring(0, 7)}`;
 
   log.info('Starting Self-Healing Workflow', {
     workflowId,
@@ -103,9 +134,14 @@ export async function SelfHealingWorkflow(
   let rootCause: RootCause | undefined;
   let patchApplied = false;
   let testsPassed = false;
+  let proofStatus: ProofStatus = 'skipped';
   let proofsValidated = false;
+  let peripheralGatesPassed = true;
   let merged = false;
   let error: string | undefined;
+  let healingHeadSha = input.headSha;
+  let activeBranch = input.branch;
+  let diagnosisAttempt = 0;
 
   const statusBase = {
     repository: input.repository,
@@ -157,7 +193,7 @@ export async function SelfHealingWorkflow(
       },
     });
 
-    const diagnosisResult = await diagnoseFailure({
+    let diagnosisResult = await diagnoseFailure({
       repository: input.repository,
       workflowRunId: input.workflowRunId,
       headSha: input.headSha,
@@ -219,9 +255,18 @@ export async function SelfHealingWorkflow(
         throw new Error(`Failed to apply patch: ${patchResult.error}`);
       }
 
+      healingHeadSha = resolveHealingHeadSha(
+        healingHeadSha,
+        patchResult.headSha
+      );
+      if (patchResult.branch) {
+        activeBranch = patchResult.branch;
+      }
+
       log.info('Patch applied successfully', {
         workflowId,
-        patchSha: patchResult.patchSha,
+        healingBranch: activeBranch,
+        healingHeadSha,
         filesChanged: patchResult.filesChanged,
       });
     } else {
@@ -233,7 +278,7 @@ export async function SelfHealingWorkflow(
       workflowId,
       state: currentState,
       timestamp: new Date().toISOString(),
-      data: { patchApplied },
+      data: { patchApplied, healingHeadSha, activeBranch },
       ...statusBase,
     });
 
@@ -249,75 +294,148 @@ export async function SelfHealingWorkflow(
         repository: input.repository,
         workflowRunId: input.workflowRunId,
         patchApplied,
+        healingHeadSha,
         timestamp: new Date().toISOString(),
       },
     });
 
-    const testResult = await runTests({
+    let testResult = await runTests({
       repository: input.repository,
-      headSha: input.headSha,
-      branch: input.branch,
+      headSha: healingHeadSha,
+      branch: activeBranch,
+      diagnosisAttempt,
     });
 
     testsPassed = testResult.success;
+
+    // Diagnosis retry loop: activity sets retryDiagnosis when eligible under MAX_DIAGNOSIS_RETRIES
+    while (!testsPassed && testResult.retryDiagnosis) {
+      diagnosisAttempt += 1;
+      log.info('Retrying diagnosis due to test failure', {
+        workflowId,
+        diagnosisAttempt,
+        testError: testResult.error,
+      });
+
+      currentState = WorkflowState.DIAGNOSE;
+      await updateWorkflowStatus({
+        workflowId,
+        state: currentState,
+        timestamp: new Date().toISOString(),
+        data: { testFailure: testResult, diagnosisAttempt },
+        ...statusBase,
+      });
+
+      diagnosisResult = await diagnoseFailure({
+        repository: input.repository,
+        workflowRunId: input.workflowRunId,
+        headSha: healingHeadSha,
+        branch: activeBranch,
+        installationId: input.installationId,
+        actor: input.actor,
+        failureData,
+        testFailure: testResult,
+      });
+      rootCause = diagnosisResult.rootCause;
+
+      if (
+        diagnosisResult.rootCause === RootCause.UNKNOWN ||
+        !diagnosisResult.patch
+      ) {
+        break;
+      }
+
+      currentState = WorkflowState.PATCH;
+      const retryPatchResult = await applyPatch({
+        repository: input.repository,
+        headSha: healingHeadSha,
+        branch: activeBranch,
+        patch: diagnosisResult.patch,
+        rootCause: diagnosisResult.rootCause,
+        installationId: input.installationId,
+        workflowRunId: input.workflowRunId,
+      });
+
+      if (!retryPatchResult.success) {
+        break;
+      }
+
+      patchApplied = true;
+      healingHeadSha = resolveHealingHeadSha(
+        healingHeadSha,
+        retryPatchResult.headSha
+      );
+      if (retryPatchResult.branch) {
+        activeBranch = retryPatchResult.branch;
+      }
+
+      currentState = WorkflowState.TEST;
+      testResult = await runTests({
+        repository: input.repository,
+        headSha: healingHeadSha,
+        branch: activeBranch,
+        diagnosisAttempt,
+      });
+      testsPassed = testResult.success;
+    }
 
     if (!testsPassed) {
       log.warn('Tests failed after patch', {
         workflowId,
         testError: testResult.error,
         testOutput: testResult.output,
+        diagnosisAttempt,
       });
-
-      if (testResult.retryDiagnosis) {
-        log.info('Retrying diagnosis due to test failure', { workflowId });
-
-        currentState = WorkflowState.DIAGNOSE;
-        await updateWorkflowStatus({
-          workflowId,
-          state: currentState,
-          timestamp: new Date().toISOString(),
-          data: { testFailure: testResult },
-          ...statusBase,
-        });
-
-        const retryDiagnosisResult = await diagnoseFailure({
-          repository: input.repository,
-          workflowRunId: input.workflowRunId,
-          headSha: input.headSha,
-          branch: input.branch,
-          installationId: input.installationId,
-          actor: input.actor,
-          failureData,
-          testFailure: testResult,
-        });
-
-        if (
-          retryDiagnosisResult.rootCause !== RootCause.UNKNOWN &&
-          retryDiagnosisResult.patch
-        ) {
-          const retryPatchResult = await applyPatch({
-            repository: input.repository,
-            headSha: input.headSha,
-            branch: input.branch,
-            patch: retryDiagnosisResult.patch,
-            rootCause: retryDiagnosisResult.rootCause,
-            installationId: input.installationId,
-            workflowRunId: input.workflowRunId,
-          });
-
-          if (retryPatchResult.success) {
-            const retryTestResult = await runTests({
-              repository: input.repository,
-              headSha: input.headSha,
-              branch: input.branch,
-            });
-
-            testsPassed = retryTestResult.success;
-          }
-        }
-      }
     } else {
-      log.info('Tests passed after patch', { workflowId });
+      log.info('Tests passed after patch', {
+        workflowId,
+        healingHeadSha,
+        activeBranch,
+      });
+    }
+
+    // --- Optional peripheral gates (default off; activities no-op when disabled) ---
+    let staticBlocksMerge = false;
+    let fuzzBlocksMerge = false;
+    let attestBlocksMerge = false;
+
+    if (testsPassed) {
+      const staticResult = await runStaticAnalysis({
+        repository: input.repository,
+        headSha: healingHeadSha,
+        branch: activeBranch,
+      });
+      staticBlocksMerge = staticResult.blocksMerge;
+      if (staticResult.skipped) {
+        log.info('Static analysis skipped (gate off)', { workflowId });
+      } else if (staticBlocksMerge) {
+        log.warn('Static analysis blocked merge', {
+          workflowId,
+          error: staticResult.error,
+          highSeverityCount: staticResult.highSeverityCount,
+        });
+      } else {
+        log.info('Static analysis passed', { workflowId });
+      }
+
+      const fuzzResult = await runFuzzing({
+        repository: input.repository,
+        branch: activeBranch,
+        prePatchCommit: input.headSha,
+        postPatchCommit: healingHeadSha,
+      });
+      fuzzBlocksMerge = fuzzResult.blocksMerge;
+      if (fuzzResult.skipped) {
+        log.info('Fuzzing skipped (gate off)', { workflowId });
+      } else if (fuzzBlocksMerge) {
+        log.warn('Fuzzing blocked merge', {
+          workflowId,
+          error: fuzzResult.error,
+          crashCount: fuzzResult.crashCount,
+        });
+      } else {
+        log.info('Fuzzing passed', { workflowId });
+      }
     }
 
     currentState = WorkflowState.PROVE;
@@ -325,7 +443,12 @@ export async function SelfHealingWorkflow(
       workflowId,
       state: currentState,
       timestamp: new Date().toISOString(),
-      data: { testsPassed },
+      data: {
+        testsPassed,
+        healingHeadSha,
+        staticBlocksMerge,
+        fuzzBlocksMerge,
+      },
       ...statusBase,
     });
 
@@ -345,36 +468,86 @@ export async function SelfHealingWorkflow(
       },
     });
 
+    let satisfiesMergePolicy = false;
+
     if (testsPassed) {
       const proofResult = await validateProofs({
         repository: input.repository,
-        headSha: input.headSha,
-        branch: input.branch,
-        proofFiles: [],
+        headSha: healingHeadSha,
+        branch: activeBranch,
+        installationId: input.installationId,
       });
 
-      proofsValidated = proofResult.success;
+      proofStatus = proofResult.status;
+      proofsValidated = proofResult.status === 'passed';
+      satisfiesMergePolicy = proofResult.satisfiesMergePolicy;
 
-      if (!proofsValidated) {
+      if (proofStatus === 'failed') {
         log.warn('Proofs validation failed', {
           workflowId,
           proofError: proofResult.error,
         });
+      } else if (proofStatus === 'skipped') {
+        log.info('Proofs skipped (empty or Lean disabled)', {
+          workflowId,
+          requireProofs: proofResult.requireProofs,
+          satisfiesMergePolicy,
+        });
       } else {
         log.info('Proofs validated successfully', { workflowId });
+      }
+
+      const attestResult = await generateAttestation({
+        repository: input.repository,
+        headSha: healingHeadSha,
+        branch: activeBranch,
+        workflowId,
+        workflowRunId: input.workflowRunId,
+      });
+      attestBlocksMerge = attestResult.blocksMerge;
+      if (attestResult.skipped) {
+        log.info('Attestation skipped (gate off)', { workflowId });
+      } else if (attestBlocksMerge) {
+        log.warn('Attestation blocked merge', {
+          workflowId,
+          error: attestResult.error,
+        });
+      } else {
+        log.info('Attestation verified', { workflowId });
       }
     } else {
       log.info('Skipping proofs validation due to test failure', {
         workflowId,
       });
+      proofStatus = 'skipped';
+      satisfiesMergePolicy = false;
     }
+
+    const mergeGate = evaluateMergeGate({
+      testsPassed,
+      satisfiesMergePolicy,
+      staticBlocksMerge,
+      fuzzBlocksMerge,
+      attestBlocksMerge,
+    });
+    peripheralGatesPassed = mergeGate.peripheralGatesPassed;
 
     currentState = WorkflowState.MERGE;
     await updateWorkflowStatus({
       workflowId,
       state: currentState,
       timestamp: new Date().toISOString(),
-      data: { testsPassed, proofsValidated },
+      data: {
+        testsPassed,
+        proofStatus,
+        proofsValidated,
+        satisfiesMergePolicy,
+        peripheralGatesPassed,
+        staticBlocksMerge,
+        fuzzBlocksMerge,
+        attestBlocksMerge,
+        mergeBlockReasons: mergeGate.blockReasons,
+      },
       ...statusBase,
     });
 
@@ -390,19 +563,21 @@ export async function SelfHealingWorkflow(
         repository: input.repository,
         workflowRunId: input.workflowRunId,
         testsPassed,
+        proofStatus,
         proofsValidated,
+        peripheralGatesPassed,
         timestamp: new Date().toISOString(),
       },
     });
 
-    if (testsPassed && proofsValidated) {
+    if (mergeGate.shouldAttemptMerge) {
       const mergeResult = await mergeChanges({
         repository: input.repository,
         installationId: input.installationId,
         baseBranch: input.branch,
-        headBranch: healingBranch,
+        headBranch: activeBranch,
         title: `fix(ci): self-healing for ${rootCause || 'unknown issue'}`,
-        body: `Automated fix from Self-Healing CI.\n\n- Root cause: ${String(rootCause)}\n- Patch applied: ${patchApplied}\n- Tests passed: ${testsPassed}\n- Proofs: ${proofsValidated}`,
+        body: `Automated fix from Self-Healing CI.\n\n- Root cause: ${String(rootCause)}\n- Patch applied: ${patchApplied}\n- Healing tip: \`${healingHeadSha}\`\n- Tests passed: ${testsPassed}\n- Proofs: ${proofStatus}\n- Peripheral gates: ${peripheralGatesPassed ? 'passed' : 'blocked'}`,
       });
 
       if (!mergeResult.success) {
@@ -421,10 +596,15 @@ export async function SelfHealingWorkflow(
         merged,
       });
     } else {
-      log.info('Skipping merge due to test or proof failure', {
+      log.info('Skipping merge due to test, proof, or peripheral gate policy', {
         workflowId,
         testsPassed,
-        proofsValidated,
+        proofStatus,
+        satisfiesMergePolicy,
+        peripheralGatesPassed,
+        staticBlocksMerge,
+        fuzzBlocksMerge,
+        attestBlocksMerge,
       });
     }
 
@@ -433,7 +613,14 @@ export async function SelfHealingWorkflow(
       workflowId,
       state: currentState,
       timestamp: new Date().toISOString(),
-      data: { testsPassed, proofsValidated, merged },
+      data: {
+        testsPassed,
+        proofStatus,
+        proofsValidated,
+        peripheralGatesPassed,
+        merged,
+        healingHeadSha,
+      },
       ...statusBase,
     });
 
@@ -449,8 +636,11 @@ export async function SelfHealingWorkflow(
         repository: input.repository,
         workflowRunId: input.workflowRunId,
         testsPassed,
+        proofStatus,
         proofsValidated,
+        peripheralGatesPassed,
         merged,
+        healingHeadSha,
         timestamp: new Date().toISOString(),
       },
     });
@@ -496,6 +686,8 @@ export async function SelfHealingWorkflow(
     patchApplied,
     testsPassed,
     proofsValidated,
+    proofStatus,
+    peripheralGatesPassed,
     merged,
     error,
     duration,
@@ -504,9 +696,12 @@ export async function SelfHealingWorkflow(
       repository: input.repository,
       workflowRunId: input.workflowRunId,
       headSha: input.headSha,
+      healingHeadSha,
+      healingBranch: activeBranch,
       branch: input.branch,
       actor: input.actor,
       installationId: input.installationId,
+      diagnosisAttempt,
     },
   };
 

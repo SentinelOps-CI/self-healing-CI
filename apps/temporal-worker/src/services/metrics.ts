@@ -189,6 +189,80 @@ export const sloViolationCounter = new Counter({
   registers: [register],
 });
 
+// CloudEvents delivery metrics
+export const cloudEventDeliveredCounter = new Counter({
+  name: 'self_healing_cloudevents_delivered_total',
+  help: 'CloudEvents successfully POSTed to ingest URL',
+  labelNames: ['event_type'],
+  registers: [register],
+});
+
+export const cloudEventLoggedOnlyCounter = new Counter({
+  name: 'self_healing_cloudevents_logged_only_total',
+  help: 'CloudEvents emitted to logs only (no ingest URL)',
+  labelNames: ['event_type'],
+  registers: [register],
+});
+
+export const cloudEventDropCounter = new Counter({
+  name: 'self_healing_cloudevents_drops_total',
+  help: 'CloudEvents that failed to deliver to ingest URL',
+  labelNames: ['event_type', 'reason'],
+  registers: [register],
+});
+
+// Cost / token metrics
+export const workflowCostTokensCounter = new Counter({
+  name: 'self_healing_workflow_cost_tokens_total',
+  help: 'Estimated Claude tokens consumed by workflows',
+  labelNames: ['repository', 'phase'],
+  registers: [register],
+});
+
+export const workflowCostApiCallsCounter = new Counter({
+  name: 'self_healing_workflow_cost_api_calls_total',
+  help: 'External API calls attributed to workflow cost accounting',
+  labelNames: ['repository', 'service'],
+  registers: [register],
+});
+
+export function recordCloudEventDelivered(eventType: string): void {
+  cloudEventDeliveredCounter.labels(eventType).inc();
+}
+
+export function recordCloudEventLoggedOnly(eventType: string): void {
+  cloudEventLoggedOnlyCounter.labels(eventType).inc();
+}
+
+export function recordCloudEventDrop(eventType: string, reason: string): void {
+  cloudEventDropCounter.labels(eventType, reason).inc();
+}
+
+export function recordWorkflowCost(params: {
+  repository: string;
+  tokens: number;
+  phase: string;
+  apiCalls?: number;
+  service?: string;
+}): void {
+  if (params.tokens > 0) {
+    workflowCostTokensCounter
+      .labels(params.repository, params.phase)
+      .inc(params.tokens);
+  }
+  if (params.apiCalls && params.apiCalls > 0) {
+    workflowCostApiCallsCounter
+      .labels(params.repository, params.service || 'claude')
+      .inc(params.apiCalls);
+  }
+  logger.info('Recorded workflow cost', {
+    repository: params.repository,
+    tokens: params.tokens,
+    phase: params.phase,
+    apiCalls: params.apiCalls,
+  });
+}
+
 /**
  * Records MTTR for a workflow
  */
@@ -514,39 +588,226 @@ export async function getMetrics(): Promise<string> {
 }
 
 /**
- * Calculates and updates SLO metrics
+ * Calculates and updates SLO metrics from in-process Prometheus histograms/gauges.
  */
 export function calculateSLOMetrics(repository: string): void {
-  // Calculate MTTR p95 and p99
   const mttrValues = mttrHistogram.get();
   const repositoryMttrValues = mttrValues.values.filter(
     v => v.labels.repository === repository
   );
 
   if (repositoryMttrValues.length > 0) {
-    const durations = repositoryMttrValues.map(v => v.value);
+    const durations = repositoryMttrValues
+      .map(v => Number(v.value))
+      .filter(n => Number.isFinite(n) && n > 0);
     durations.sort((a, b) => a - b);
 
-    const p95Index = Math.floor(durations.length * 0.95);
-    const p99Index = Math.floor(durations.length * 0.99);
-
-    const p95Value = durations[p95Index] || 0;
-    const p99Value = durations[p99Index] || 0;
+    let p95Value = 0;
+    let p99Value = 0;
+    if (durations.length > 0) {
+      const p95Index = Math.floor(durations.length * 0.95);
+      const p99Index = Math.floor(durations.length * 0.99);
+      p95Value = durations[p95Index] || durations[durations.length - 1] || 0;
+      p99Value = durations[p99Index] || durations[durations.length - 1] || 0;
+    }
 
     mttrGauge.labels(repository).set(p95Value);
     mttrP99Gauge.labels(repository).set(p99Value);
 
-    // Check SLO compliance (MTTR < 5min p95, < 15min p99)
-    const mttrP95Compliant = p95Value <= 300; // 5 minutes
-    const mttrP99Compliant = p99Value <= 900; // 15 minutes
-
+    const mttrP95Compliant = p95Value <= 300;
+    const mttrP99Compliant = p99Value <= 900;
     const compliancePercent = mttrP95Compliant && mttrP99Compliant ? 100 : 0;
     recordSLOCompliance('mttr', repository, compliancePercent);
 
-    if (!mttrP95Compliant || !mttrP99Compliant) {
+    if (durations.length > 0 && (!mttrP95Compliant || !mttrP99Compliant)) {
       recordSLOViolation('mttr', repository, 'high');
     }
   }
 
+  refreshRateSLO(
+    repository,
+    'diagnosis_accuracy',
+    diagnosisAttemptsCounter,
+    diagnosisAccuracyGauge,
+    95
+  );
+  refreshRateSLO(
+    repository,
+    'proof_success_rate',
+    proofAttemptsCounter,
+    proofSuccessRateGauge,
+    95
+  );
+  refreshRateSLO(
+    repository,
+    'patch_success_rate',
+    patchAttemptsCounter,
+    patchSuccessRateGauge,
+    90
+  );
+
   logger.info('Calculated SLO metrics', { repository });
+}
+
+function refreshRateSLO(
+  repository: string,
+  sloName: string,
+  attemptsCounter: Counter,
+  rateGauge: Gauge,
+  targetPercent: number
+): void {
+  const data = attemptsCounter.get();
+  const repoValues = data.values.filter(
+    v => v.labels.repository === repository
+  );
+  if (repoValues.length === 0) {
+    return;
+  }
+
+  let success = 0;
+  let total = 0;
+  for (const v of repoValues) {
+    const n = Number(v.value) || 0;
+    total += n;
+    const successLabel = v.labels.success ?? v.labels.verdict;
+    if (
+      successLabel === 'true' ||
+      successLabel === 'passed' ||
+      successLabel === 'success'
+    ) {
+      success += n;
+    }
+  }
+  if (total === 0) {
+    return;
+  }
+  const percent = (success / total) * 100;
+  // proof/patch gauges may have an extra label; set repository-scoped compliance
+  try {
+    rateGauge.labels(repository, 'all').set(percent);
+  } catch {
+    try {
+      rateGauge.labels(repository).set(percent);
+    } catch {
+      // ignore label mismatch
+    }
+  }
+  recordSLOCompliance(
+    sloName,
+    repository,
+    percent >= targetPercent ? 100 : percent
+  );
+  if (percent < targetPercent) {
+    recordSLOViolation(sloName, repository, 'medium');
+  }
+}
+
+export interface SLOStatusReport {
+  repository: string;
+  dataAvailable: boolean;
+  slos: {
+    mttr: {
+      p95TargetSeconds: number;
+      p99TargetSeconds: number;
+      p95Seconds: number | null;
+      p99Seconds: number | null;
+      compliant: boolean | null;
+    };
+    diagnosis_accuracy: {
+      targetPercent: number;
+      currentPercent: number | null;
+      compliant: boolean | null;
+    };
+    proof_success_rate: {
+      targetPercent: number;
+      currentPercent: number | null;
+      compliant: boolean | null;
+    };
+    patch_success_rate: {
+      targetPercent: number;
+      currentPercent: number | null;
+      compliant: boolean | null;
+    };
+  };
+  timestamp: string;
+}
+
+function readGaugeValue(gauge: Gauge, ...labelValues: string[]): number | null {
+  try {
+    const data = gauge.get();
+    const match = data.values.find(v => {
+      const labels = Object.values(v.labels);
+      return labelValues.every(
+        (lv, i) => labels[i] === lv || v.labels.repository === labelValues[0]
+      );
+    });
+    if (!match) {
+      // Prefer exact repository label
+      const byRepo = data.values.find(
+        v => v.labels.repository === labelValues[0]
+      );
+      if (!byRepo) {
+        return null;
+      }
+      return Number(byRepo.value);
+    }
+    return Number(match.value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Compute a real SLO status report from Prometheus gauges after refreshing.
+ */
+export function getSLOComplianceReport(repository: string): SLOStatusReport {
+  calculateSLOMetrics(repository);
+
+  const p95 = readGaugeValue(mttrGauge, repository);
+  const p99 = readGaugeValue(mttrP99Gauge, repository);
+  const diagnosis = readGaugeValue(diagnosisAccuracyGauge, repository, 'all');
+  const proof = readGaugeValue(proofSuccessRateGauge, repository, 'all');
+  const patch = readGaugeValue(patchSuccessRateGauge, repository, 'all');
+
+  const mttrCompliant =
+    p95 === null && p99 === null
+      ? null
+      : (p95 === null || p95 <= 300) && (p99 === null || p99 <= 900);
+
+  const dataAvailable =
+    p95 !== null ||
+    p99 !== null ||
+    diagnosis !== null ||
+    proof !== null ||
+    patch !== null;
+
+  return {
+    repository,
+    dataAvailable,
+    slos: {
+      mttr: {
+        p95TargetSeconds: 300,
+        p99TargetSeconds: 900,
+        p95Seconds: p95,
+        p99Seconds: p99,
+        compliant: mttrCompliant,
+      },
+      diagnosis_accuracy: {
+        targetPercent: 95,
+        currentPercent: diagnosis,
+        compliant: diagnosis === null ? null : diagnosis >= 95,
+      },
+      proof_success_rate: {
+        targetPercent: 95,
+        currentPercent: proof,
+        compliant: proof === null ? null : proof >= 95,
+      },
+      patch_success_rate: {
+        targetPercent: 90,
+        currentPercent: patch,
+        compliant: patch === null ? null : patch >= 90,
+      },
+    },
+    timestamp: new Date().toISOString(),
+  };
 }
