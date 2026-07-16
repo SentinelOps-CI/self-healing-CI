@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import { getCostCaps } from '../config/self-healing-env.js';
 import type { FailureData } from '../types/failure-data.js';
 import { logger } from '../utils/logger.js';
 import {
@@ -14,15 +15,15 @@ export interface CollectFailureLogsInput {
   installationId: number;
 }
 
-const MAX_LOG_CHARS = 400_000;
-
 /**
  * Collect workflow failure context from the GitHub API (jobs, logs summary, compare).
+ * Enforces hard caps on failed-job zip downloads and total log characters (fail-closed).
  */
 export async function collectFailureLogs(
   input: CollectFailureLogsInput
 ): Promise<FailureData> {
   const startTime = Date.now();
+  const caps = getCostCaps();
   const { owner, repo } = parseRepository(input.repository);
   const octokit = await createInstallationOctokit(input.installationId);
 
@@ -44,6 +45,7 @@ export async function collectFailureLogs(
 
   const failedJobSummaries: string[] = [];
   let buildLogs = `Workflow: ${run.name || 'unknown'}\nConclusion: ${run.conclusion}\nHTML: ${run.html_url}\n\n`;
+  let failedJobZipsDownloaded = 0;
 
   for (const job of jobs) {
     if (job.conclusion !== 'failure' && job.conclusion !== 'cancelled') {
@@ -55,15 +57,24 @@ export async function collectFailureLogs(
         jobSection += `  - failed step: ${step.name}\n`;
       }
     }
+
+    if (failedJobZipsDownloaded >= caps.maxFailedJobZips) {
+      jobSection += `\n### Log excerpt\n...[skipped: SELF_HEALING_MAX_FAILED_JOB_LOGS=${caps.maxFailedJobZips}]\n`;
+      failedJobSummaries.push(jobSection);
+      continue;
+    }
+
     try {
       const logText = await downloadJobLogsZipText(
         octokit,
         owner,
         repo,
-        job.id
+        job.id,
+        caps.maxLogChars
       );
       if (logText) {
         jobSection += `\n### Log excerpt\n${logText}\n`;
+        failedJobZipsDownloaded += 1;
       }
     } catch (e) {
       logger.warn('Could not download job logs', {
@@ -75,8 +86,8 @@ export async function collectFailureLogs(
   }
 
   buildLogs += failedJobSummaries.join('\n');
-  if (buildLogs.length > MAX_LOG_CHARS) {
-    buildLogs = `${buildLogs.slice(0, MAX_LOG_CHARS)}\n...[truncated]`;
+  if (buildLogs.length > caps.maxLogChars) {
+    buildLogs = `${buildLogs.slice(0, caps.maxLogChars)}\n...[truncated maxLogChars=${caps.maxLogChars}]`;
   }
 
   const runExt = run as typeof run & { before?: string | null };
@@ -124,6 +135,8 @@ export async function collectFailureLogs(
     workflowRunId: input.workflowRunId,
     durationMs: Date.now() - startTime,
     logChars: buildLogs.length,
+    failedJobZipsDownloaded,
+    maxFailedJobZips: caps.maxFailedJobZips,
   });
 
   return {
@@ -149,7 +162,8 @@ async function downloadJobLogsZipText(
   octokit: Awaited<ReturnType<typeof createInstallationOctokit>>,
   owner: string,
   repo: string,
-  jobId: number
+  jobId: number,
+  maxChars: number
 ): Promise<string> {
   const response = await octokit.request({
     method: 'GET',
@@ -185,9 +199,10 @@ async function downloadJobLogsZipText(
     }
   }
 
+  const perJobCap = Math.min(200_000, Math.floor(maxChars / 2));
   let text = parts.join('\n\n');
-  if (text.length > 200_000) {
-    text = `${text.slice(0, 200_000)}\n...[truncated]`;
+  if (text.length > perJobCap) {
+    text = `${text.slice(0, perJobCap)}\n...[truncated]`;
   }
   return text;
 }
