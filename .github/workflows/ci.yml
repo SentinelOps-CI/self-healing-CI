@@ -8,7 +8,7 @@ on:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v4
@@ -25,29 +25,102 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build Claude service (types for worker)
-        run: pnpm --filter @self-healing-ci/claude run build
-
-      - name: Build Freestyle and Lean (worker optional backends)
+      - name: Build all workspace packages
         run: |
+          pnpm --filter @self-healing-ci/exec-safe run build
+          pnpm --filter @self-healing-ci/claude run build
           pnpm --filter @self-healing-ci/freestyle run build
           pnpm --filter @self-healing-ci/lean run build
+          pnpm --filter @self-healing-ci/morph run build
+          pnpm --filter @self-healing-ci/static-analysis run build
+          pnpm --filter @self-healing-ci/fuzzing run build
+          pnpm --filter @self-healing-ci/attestation run build
 
-      - name: Typecheck
+      - name: Typecheck apps
         run: |
           pnpm --filter @self-healing-ci/temporal-worker exec tsc --noEmit
           pnpm --filter @self-healing-ci/github-app exec tsc --noEmit
 
-      - name: Lint
+      - name: Lint apps
         run: |
           pnpm --filter @self-healing-ci/temporal-worker run lint
           pnpm --filter @self-healing-ci/github-app run lint
 
-      - name: Test
+      - name: Install Temporal CLI (for WorkflowEnvironment tests)
         run: |
+          # Install from GitHub Releases (avoids temporal.download MITM / TLS flakes).
+          # Never set NODE_TLS_REJECT_UNAUTHORIZED=0 here.
+          node scripts/install-temporal-cli.js --version=1.7.2 --dir="$HOME/.temporalio/bin"
+          echo "$HOME/.temporalio/bin" >> "$GITHUB_PATH"
+          temporal --version
+
+      - name: Test all workspace packages
+        env:
+          # Fail closed: real @temporalio/testing WorkflowEnvironment assertions.
+          SELF_HEALING_RUN_TEMPORAL_TESTS: 'true'
+          SELF_HEALING_REQUIRE_TEMPORAL_TESTS: 'true'
+          TEMPORAL_CLI_PATH: /home/runner/.temporalio/bin/temporal
+        run: |
+          pnpm --filter @self-healing-ci/exec-safe test
+          pnpm --filter @self-healing-ci/claude test
+          pnpm --filter @self-healing-ci/freestyle test
+          pnpm --filter @self-healing-ci/lean test
+          pnpm --filter @self-healing-ci/morph test
+          pnpm --filter @self-healing-ci/static-analysis test
+          pnpm --filter @self-healing-ci/fuzzing test
+          pnpm --filter @self-healing-ci/attestation test
           pnpm --filter @self-healing-ci/temporal-worker test
           pnpm --filter @self-healing-ci/github-app test
 
-      - name: Audit (informational)
-        run: pnpm audit --audit-level=high
-        continue-on-error: true
+      - name: Soak and cost harnesses
+        run: |
+          node scripts/soak-harness.js
+          node scripts/soak-worker-restart.js
+          node scripts/cost-harness.js
+
+      - name: Audit (blocking high/critical)
+        run: node scripts/pnpm-audit-gate.js
+        # Uses npm bulk advisory API (pnpm 8's `pnpm audit` hits a retired 410 endpoint).
+        # Allowlist temporary exceptions in .pnpm-audit-ignore (reviewed, time-boxed).
+        # Do not use continue-on-error for dependency CVEs.
+        # Never set NODE_TLS_REJECT_UNAUTHORIZED=0 here — fix the trust store instead.
+
+  freestyle-docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # GitHub-hosted runners always expose Docker; gate keeps the job honest if
+    # that ever changes (forks / self-hosted without a daemon).
+    if: ${{ vars.SELF_HEALING_SKIP_DOCKER != 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 8
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+
+      - name: Verify Docker daemon
+        run: |
+          docker version
+          docker info
+          test -S /var/run/docker.sock
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Freestyle
+        run: pnpm --filter @self-healing-ci/freestyle run build
+
+      - name: Pull alpine fixture image
+        run: docker pull alpine:3.19
+
+      - name: Freestyle Docker integration tests
+        run: pnpm --filter @self-healing-ci/freestyle test -- freestyle-client.docker.test.ts
+        env:
+          SELF_HEALING_REQUIRE_DOCKER: 'true'
+          SELF_HEALING_TEST_EXECUTION_MODE: docker
+          DOCKER_SOCKET: /var/run/docker.sock
