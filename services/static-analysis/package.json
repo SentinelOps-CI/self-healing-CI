@@ -4,39 +4,32 @@
   "description": "Static analysis service for self-healing CI with ESLint, Rust Clippy, Ruff, and Semgrep integration",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "type": "module",
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
-    "test": "jest",
-    "test:coverage": "jest --coverage",
+    "test": "node --experimental-vm-modules ../../node_modules/jest/bin/jest.js",
+    "test:coverage": "node --experimental-vm-modules ../../node_modules/jest/bin/jest.js --coverage",
     "lint": "eslint src/**/*.ts",
     "lint:fix": "eslint src/**/*.ts --fix",
     "format": "prettier --write src/**/*.ts",
     "type-check": "tsc --noEmit",
-    "security:scan": "npm audit && semgrep --config=auto .",
-    "clean": "rm -rf dist node_modules"
+    "clean": "rm -rf dist"
   },
   "dependencies": {
-    "@types/node": "^20.0.0",
-    "axios": "^1.6.0",
-    "eslint": "^8.57.0",
-    "@typescript-eslint/eslint-plugin": "^7.0.0",
-    "@typescript-eslint/parser": "^7.0.0",
-    "semgrep": "^1.0.0",
-    "ruff": "^1.5.4",
-    "glob": "^10.3.0",
+    "@self-healing-ci/exec-safe": "workspace:*",
     "chalk": "^5.3.0",
+    "glob": "^10.3.0",
     "ora": "^8.0.0"
   },
   "devDependencies": {
     "@types/jest": "^29.5.0",
-    "@types/glob": "^8.1.0",
+    "@types/node": "^20.0.0",
+    "eslint": "^8.57.0",
     "jest": "^29.7.0",
-    "ts-jest": "^29.1.0",
-    "typescript": "^5.3.0",
     "prettier": "^3.1.0",
-    "eslint-config-prettier": "^9.1.0",
-    "eslint-plugin-prettier": "^5.1.0"
+    "ts-jest": "^29.1.0",
+    "typescript": "^5.3.0"
   },
   "keywords": [
     "static-analysis",
@@ -48,5 +41,8 @@
     "code-quality"
   ],
   "author": "Self-Healing CI Team",
-  "license": "MIT"
+  "license": "MIT",
+  "engines": {
+    "node": "^20.0.0"
+  }
 }
