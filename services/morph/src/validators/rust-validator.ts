@@ -68,6 +68,7 @@ export class RustValidator implements CompilationValidator {
         errors: [
           error instanceof Error ? error.message : 'Rust validation failed',
         ],
+        warnings: [],
         duration: Date.now() - startTime,
         language: 'rust',
       };

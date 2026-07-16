@@ -1,13 +1,18 @@
 # `@self-healing-ci/morph`
 
-Patch application helpers with compilation validation (TypeScript, Rust, JavaScript validators). The worker may call a **remote** Morph HTTP API for `PATCH_BACKEND=morph`; this package supplies the richer local validation path when integrated.
+Canonical Morph client for automated patch apply with format validation.
 
-## Build
+- **HTTP adapter** (`morphApplyPatchHttp`): single remote apply entrypoint
+- **MorphClient**: validation + HTTP apply; optional local compilation checks
+- **Worker**: `PATCH_BACKEND=morph` uses `MorphClient.fromEnv()` (no ad-hoc axios)
+
+## Build / test
 
 ```bash
 pnpm --filter @self-healing-ci/morph run build
+pnpm --filter @self-healing-ci/morph test
 ```
 
 ## Configuration
 
-See root [.env.example](../../.env.example): `MORPH_API_KEY`, `MORPH_API_URL`, `PATCH_BACKEND`.
+See root `.env.example`: `MORPH_API_KEY`, `MORPH_API_URL`, `MORPH_APPLY_PATH`, `MORPH_TIMEOUT_MS`, `PATCH_BACKEND`.

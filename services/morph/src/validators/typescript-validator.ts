@@ -27,9 +27,8 @@ export class TypeScriptValidator implements CompilationValidator {
 
     try {
       // Check if TypeScript is available
-      const hasTypeScript = await this.checkTypeScriptAvailability(
-        workspacePath
-      );
+      const hasTypeScript =
+        await this.checkTypeScriptAvailability(workspacePath);
       if (!hasTypeScript) {
         return {
           success: true,
@@ -69,6 +68,7 @@ export class TypeScriptValidator implements CompilationValidator {
             ? error.message
             : 'TypeScript validation failed',
         ],
+        warnings: [],
         duration: Date.now() - startTime,
         language: 'typescript',
       };
