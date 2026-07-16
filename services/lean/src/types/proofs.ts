@@ -232,6 +232,11 @@ export interface ProofValidationConfig {
   parallelExecution: boolean;
   maxParallelTheorems: number;
   logLevel: 'debug' | 'info' | 'warn' | 'error';
+  /**
+   * When true, `sorry`/`admit` may count as validated (dev only).
+   * Prefer env `LEAN_ALLOW_SORRY=true`; default is false (fail closed).
+   */
+  allowSorry: boolean;
 }
 
 /**
@@ -245,4 +250,5 @@ export const DEFAULT_PROOF_VALIDATION_CONFIG: ProofValidationConfig = {
   parallelExecution: true,
   maxParallelTheorems: 4,
   logLevel: 'info',
+  allowSorry: false,
 };

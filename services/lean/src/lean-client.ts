@@ -1,7 +1,12 @@
-import { execa } from 'execa';
+import { execFileAsync } from '@self-healing-ci/exec-safe';
 import fs from 'fs-extra';
 import path from 'path';
 import { logger } from './logger.js';
+import {
+  containsSorryOrAdmit,
+  evaluateSorryPolicy,
+  isSorryAllowed,
+} from './sorry-policy.js';
 import {
   DEFAULT_LEAN_TEMPLATE,
   DEFAULT_PROOF_VALIDATION_CONFIG,
@@ -24,19 +29,38 @@ export interface LeanClientOptions {
   maxParallelExecutions?: number;
 }
 
+export interface ValidateProofFilesRequest {
+  repository: string;
+  headSha: string;
+  branch: string;
+  installationId: number;
+  /** Relative paths under workspacePath (or absolute under it). */
+  proofFiles: string[];
+  timeout?: number;
+  /** Override workspace; defaults to client workspacePath. */
+  workspacePath?: string;
+}
+
 export class LeanClient {
   private readonly config: ProofValidationConfig;
   private readonly workspacePath: string;
   private readonly maxParallelExecutions: number;
 
   constructor(options: LeanClientOptions = {}) {
-    this.config = { ...DEFAULT_PROOF_VALIDATION_CONFIG, ...options.config };
+    this.config = {
+      ...DEFAULT_PROOF_VALIDATION_CONFIG,
+      ...options.config,
+      // Prefer explicit constructor flag; otherwise LEAN_ALLOW_SORRY env (dev only).
+      allowSorry: isSorryAllowed(options.config?.allowSorry),
+    };
     this.workspacePath = options.workspacePath || '/tmp/lean-proofs';
     this.maxParallelExecutions = options.maxParallelExecutions || 4;
   }
 
   /**
-   * Validate proofs for invariants
+   * Validate proofs for invariants (generates candidate theorems, then
+   * machine-checks them). Never treats `sorry`/`admit` as success unless
+   * LEAN_ALLOW_SORRY / config.allowSorry is enabled.
    */
   async validateProofs(
     request: ProofValidationRequest
@@ -44,65 +68,36 @@ export class LeanClient {
     const startTime = Date.now();
     const validationId = `lean-${Date.now()}-${Math.random()
       .toString(36)
-      .substr(2, 9)}`;
+      .slice(2, 11)}`;
 
     logger.info('Starting proof validation', {
       validationId,
       repository: request.repository,
       invariantsCount: request.invariants.length,
       timeout: request.timeout,
+      allowSorry: this.config.allowSorry,
     });
 
     try {
-      // Create Lean workspace
       const workspaceDir = path.join(this.workspacePath, validationId);
       await this.createLeanWorkspace(workspaceDir);
 
-      // Generate theorems from invariants
       const theorems = await this.generateTheoremsFromInvariants(
         request.invariants,
         request.maxTheorems
       );
 
-      // Validate theorems in parallel
       const validationResults = await this.validateTheoremsParallel(
         theorems,
         workspaceDir,
         request.timeout
       );
 
-      // Aggregate results
-      const validatedTheorems = validationResults.filter(
-        t => t.status === 'proven'
+      return this.aggregateTheoremResults(
+        validationResults,
+        Date.now() - startTime,
+        validationId
       );
-      const failedTheorems = validationResults.filter(
-        t => t.status !== 'proven'
-      );
-
-      const summary = {
-        total: validationResults.length,
-        proven: validatedTheorems.length,
-        unproven: failedTheorems.filter(t => t.status === 'unproven').length,
-        sorry: failedTheorems.filter(t => t.status === 'sorry').length,
-        error: failedTheorems.filter(t => t.status === 'error').length,
-      };
-
-      const duration = Date.now() - startTime;
-
-      logger.info('Proof validation completed', {
-        validationId,
-        total: summary.total,
-        proven: summary.proven,
-        duration,
-      });
-
-      return {
-        success: summary.proven > 0,
-        validatedTheorems,
-        failedTheorems,
-        totalDuration: duration,
-        summary,
-      };
     } catch (error) {
       logger.error('Proof validation failed', {
         validationId,
@@ -128,7 +123,148 @@ export class LeanClient {
   }
 
   /**
-   * Generate proof for specific invariant
+   * Machine-check existing `.lean` proof files via sorry policy + `lake build`
+   * (preferred) or per-file `lean` invocation.
+   */
+  async validateProofFiles(
+    request: ValidateProofFilesRequest
+  ): Promise<ProofValidationResult> {
+    const startTime = Date.now();
+    const workspaceDir = request.workspacePath || this.workspacePath;
+    const timeout = request.timeout ?? this.config.timeout;
+    const theorems: Theorem[] = [];
+
+    logger.info('Validating existing proof files', {
+      repository: request.repository,
+      proofFileCount: request.proofFiles.length,
+      workspaceDir,
+      allowSorry: this.config.allowSorry,
+    });
+
+    if (request.proofFiles.length === 0) {
+      return {
+        success: false,
+        validatedTheorems: [],
+        failedTheorems: [],
+        totalDuration: Date.now() - startTime,
+        error: 'No proof files to validate',
+        summary: {
+          total: 0,
+          proven: 0,
+          unproven: 0,
+          sorry: 0,
+          error: 0,
+        },
+      };
+    }
+
+    for (const rel of request.proofFiles) {
+      const abs = path.isAbsolute(rel) ? rel : path.join(workspaceDir, rel);
+      const name = path.basename(rel, '.lean').replace(/[^A-Za-z0-9_]/g, '_');
+      const t0 = Date.now();
+
+      try {
+        if (!(await fs.pathExists(abs))) {
+          theorems.push({
+            name,
+            statement: rel,
+            proof: '',
+            status: 'error',
+            confidence: 0,
+            executionTime: Date.now() - t0,
+            error: `Proof file not found: ${rel}`,
+            tactics: [],
+            dependencies: [],
+          });
+          continue;
+        }
+
+        const source = await fs.readFile(abs, 'utf8');
+        const sorryDecision = evaluateSorryPolicy(source, {
+          allowSorry: this.config.allowSorry,
+        });
+
+        if (!sorryDecision.ok) {
+          theorems.push({
+            name,
+            statement: rel,
+            proof: source.slice(0, 500),
+            status: 'sorry',
+            confidence: 0,
+            executionTime: Date.now() - t0,
+            error:
+              'Proof contains sorry/admit; set LEAN_ALLOW_SORRY=true only for local dev',
+            tactics: [],
+            dependencies: [],
+          });
+          continue;
+        }
+
+        const leanStatus = await this.runLeanOnFile(abs, workspaceDir, timeout);
+        if (leanStatus.status === 'proven' && containsSorryOrAdmit(source)) {
+          // Double-check: even if Lean exits 0 with allowSorry, record sorry status
+          // when not allowed (already handled); when allowed, still mark proven.
+          if (!this.config.allowSorry) {
+            leanStatus.status = 'sorry';
+            leanStatus.error =
+              'Proof contains sorry/admit and LEAN_ALLOW_SORRY is not enabled';
+          }
+        }
+
+        theorems.push({
+          name,
+          statement: rel,
+          proof: source.slice(0, 500),
+          status: leanStatus.status,
+          confidence: leanStatus.status === 'proven' ? 1 : 0,
+          executionTime: Date.now() - t0,
+          error: leanStatus.error,
+          tactics: [],
+          dependencies: [],
+        });
+      } catch (error) {
+        theorems.push({
+          name,
+          statement: rel,
+          proof: '',
+          status: 'error',
+          confidence: 0,
+          executionTime: Date.now() - t0,
+          error: error instanceof Error ? error.message : 'Unknown error',
+          tactics: [],
+          dependencies: [],
+        });
+      }
+    }
+
+    // Prefer a single lake build when a lakefile is present (covers the project).
+    const lakefile = path.join(workspaceDir, 'lakefile.lean');
+    if (
+      (await fs.pathExists(lakefile)) &&
+      theorems.some(t => t.status === 'proven' || t.status === 'unproven')
+    ) {
+      const lake = await this.runLakeBuild(workspaceDir, timeout);
+      if (!lake.ok) {
+        for (const t of theorems) {
+          if (t.status === 'proven') {
+            t.status = 'error';
+            t.error = lake.error ?? 'lake build failed';
+            t.confidence = 0;
+          }
+        }
+      }
+    }
+
+    return this.aggregateTheoremResults(
+      theorems,
+      Date.now() - startTime,
+      `files-${request.repository}`
+    );
+  }
+
+  /**
+   * Generate proof for specific invariant.
+   * Heuristic tactics are experimental; success requires machine check.
    */
   async generateProof(
     request: ProofGenerationRequest
@@ -136,12 +272,13 @@ export class LeanClient {
     const startTime = Date.now();
     const generationId = `lean-gen-${Date.now()}-${Math.random()
       .toString(36)
-      .substr(2, 9)}`;
+      .slice(2, 11)}`;
 
     logger.info('Generating proof for invariant', {
       generationId,
       invariant: request.invariant.name,
       maxAttempts: request.maxAttempts,
+      experimentalHeuristics: true,
     });
 
     try {
@@ -151,7 +288,6 @@ export class LeanClient {
         const attemptStart = Date.now();
 
         try {
-          // Generate proof using different strategies
           const strategy = this.selectProofStrategy(attempt);
           const proof = await this.generateProofWithStrategy(
             request.invariant,
@@ -160,14 +296,14 @@ export class LeanClient {
             request.previousAttempts
           );
 
-          // Validate the generated proof
+          // Mandatory machine check — heuristic output alone never counts as success.
           const validationResult = await this.validateSingleProof(
             proof,
             request.timeout
           );
 
           if (validationResult.status === 'proven') {
-            logger.info('Proof generated successfully', {
+            logger.info('Proof generated and machine-checked', {
               generationId,
               attempt,
               strategy,
@@ -233,25 +369,59 @@ export class LeanClient {
     }
   }
 
-  /**
-   * Create Lean workspace with project structure
-   */
+  private aggregateTheoremResults(
+    validationResults: Theorem[],
+    duration: number,
+    validationId: string
+  ): ProofValidationResult {
+    const validatedTheorems = validationResults.filter(
+      t => t.status === 'proven'
+    );
+    const failedTheorems = validationResults.filter(t => t.status !== 'proven');
+
+    const summary = {
+      total: validationResults.length,
+      proven: validatedTheorems.length,
+      unproven: failedTheorems.filter(t => t.status === 'unproven').length,
+      sorry: failedTheorems.filter(t => t.status === 'sorry').length,
+      error: failedTheorems.filter(t => t.status === 'error').length,
+    };
+
+    const success =
+      summary.total > 0 &&
+      summary.proven === summary.total &&
+      summary.sorry === 0;
+
+    logger.info('Proof validation completed', {
+      validationId,
+      total: summary.total,
+      proven: summary.proven,
+      sorry: summary.sorry,
+      success,
+      duration,
+    });
+
+    return {
+      success,
+      validatedTheorems,
+      failedTheorems,
+      totalDuration: duration,
+      summary,
+    };
+  }
+
   private async createLeanWorkspace(workspaceDir: string): Promise<void> {
     await fs.ensureDir(workspaceDir);
 
-    // Create lakefile.lean
-    const lakefileContent = `
-import Lake
+    const lakefileContent = `import Lake
 open Lake DSL
 
-package «proofs» {
-  -- add package configuration options here
-}
+package «proofs» where
+  -- generated by @self-healing-ci/lean
 
 @[default_target]
-lean_lib Proofs {
-  -- add library configuration options here
-}
+lean_lib Proofs where
+  -- generated by @self-healing-ci/lean
 `;
 
     await fs.writeFile(
@@ -259,21 +429,25 @@ lean_lib Proofs {
       lakefileContent
     );
 
-    // Create Proofs directory
     const proofsDir = path.join(workspaceDir, 'Proofs');
     await fs.ensureDir(proofsDir);
 
-    // Create main Lean file
     const mainContent = this.generateMainLeanFile();
     await fs.writeFile(path.join(proofsDir, 'Main.lean'), mainContent);
 
-    // Initialize Lake project
-    await execa(this.config.lakePath, ['update'], { cwd: workspaceDir });
+    try {
+      await execFileAsync(this.config.lakePath, ['update'], {
+        cwd: workspaceDir,
+        timeout: Math.max(this.config.timeout, 60_000),
+      });
+    } catch (error) {
+      logger.warn('lake update failed (continuing with lean file checks)', {
+        workspaceDir,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
   }
 
-  /**
-   * Generate main Lean file with imports and structure
-   */
   private generateMainLeanFile(): string {
     const { imports, definitions, theorems, main } = DEFAULT_LEAN_TEMPLATE;
 
@@ -289,9 +463,6 @@ ${main}
 `;
   }
 
-  /**
-   * Generate theorems from invariants
-   */
   private async generateTheoremsFromInvariants(
     invariants: Invariant[],
     maxTheorems: number
@@ -301,27 +472,23 @@ ${main}
     for (const invariant of invariants) {
       if (theorems.length >= maxTheorems) break;
 
-      // Generate basic theorem for invariant
-      const theorem: Theorem = {
+      // Unproven placeholder — never a validated proof. Machine check will
+      // classify `sorry` as failure unless LEAN_ALLOW_SORRY is set.
+      theorems.push({
         name: `theorem_${invariant.name}`,
         statement: invariant.predicate,
-        proof: `by sorry`, // Placeholder proof
+        proof: `by\n  sorry`,
         status: 'unproven',
         confidence: 0,
         executionTime: 0,
         tactics: [],
         dependencies: [],
-      };
-
-      theorems.push(theorem);
+      });
     }
 
     return theorems;
   }
 
-  /**
-   * Validate theorems in parallel
-   */
   private async validateTheoremsParallel(
     theorems: Theorem[],
     workspaceDir: string,
@@ -331,20 +498,17 @@ ${main}
     const chunks = this.chunkArray(theorems, this.maxParallelExecutions);
 
     for (const chunk of chunks) {
-      const chunkPromises = chunk.map(theorem =>
-        this.validateSingleTheorem(theorem, workspaceDir, timeout)
+      const chunkResults = await Promise.all(
+        chunk.map(theorem =>
+          this.validateSingleTheorem(theorem, workspaceDir, timeout)
+        )
       );
-
-      const chunkResults = await Promise.all(chunkPromises);
       results.push(...chunkResults);
     }
 
     return results;
   }
 
-  /**
-   * Validate single theorem
-   */
   private async validateSingleTheorem(
     theorem: Theorem,
     workspaceDir: string,
@@ -353,7 +517,19 @@ ${main}
     const startTime = Date.now();
 
     try {
-      // Create temporary Lean file for this theorem
+      const sorryDecision = evaluateSorryPolicy(theorem.proof, {
+        allowSorry: this.config.allowSorry,
+      });
+      if (!sorryDecision.ok) {
+        return {
+          ...theorem,
+          status: 'sorry',
+          executionTime: Date.now() - startTime,
+          error:
+            'Proof contains sorry/admit; set LEAN_ALLOW_SORRY=true only for local dev',
+        };
+      }
+
       const tempFile = path.join(
         workspaceDir,
         'Proofs',
@@ -362,29 +538,31 @@ ${main}
       const leanContent = this.generateTheoremFile(theorem);
       await fs.writeFile(tempFile, leanContent);
 
-      // Run Lean check
-      const { stdout, stderr } = await execa(
-        this.config.leanPath,
-        ['--json', tempFile],
-        {
-          cwd: workspaceDir,
-          timeout: timeout,
-          reject: false,
-        }
+      // Re-check full file content (imports + theorem).
+      const fileSorry = evaluateSorryPolicy(leanContent, {
+        allowSorry: this.config.allowSorry,
+      });
+      if (!fileSorry.ok) {
+        return {
+          ...theorem,
+          status: 'sorry',
+          executionTime: Date.now() - startTime,
+          error:
+            'Proof contains sorry/admit; set LEAN_ALLOW_SORRY=true only for local dev',
+        };
+      }
+
+      const leanStatus = await this.runLeanOnFile(
+        tempFile,
+        workspaceDir,
+        timeout
       );
-
-      const duration = Date.now() - startTime;
-      const output = stderr || stdout;
-
-      // Parse Lean output
-      const status = this.parseLeanOutput(output);
-      const error = status === 'error' ? output : undefined;
 
       return {
         ...theorem,
-        status,
-        executionTime: duration,
-        error,
+        status: leanStatus.status,
+        executionTime: Date.now() - startTime,
+        error: leanStatus.error,
       };
     } catch (error) {
       return {
@@ -396,37 +574,109 @@ ${main}
     }
   }
 
-  /**
-   * Generate Lean file for single theorem
-   */
   private generateTheoremFile(theorem: Theorem): string {
     return `${DEFAULT_LEAN_TEMPLATE.imports.join('\n')}
 
 theorem ${theorem.name} : ${theorem.statement} :=
 ${theorem.proof}
-
-#eval "${theorem.name} validated"
 `;
   }
 
   /**
-   * Parse Lean output to determine theorem status
+   * Run `lean` on a single file via execFile (no shell).
    */
-  private parseLeanOutput(output: string): Theorem['status'] {
-    if (output.includes('sorry')) return 'sorry';
-    if (output.includes('error') || output.includes('Error')) return 'error';
-    if (output.includes('unproven') || output.includes('unsolved goals'))
-      return 'unproven';
-    if (output.includes('validated') || output.includes('success'))
-      return 'proven';
-
-    // Default to unproven if unclear
-    return 'unproven';
+  private async runLeanOnFile(
+    filePath: string,
+    cwd: string,
+    timeout: number
+  ): Promise<{ status: Theorem['status']; error?: string }> {
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        this.config.leanPath,
+        [filePath],
+        {
+          cwd,
+          timeout,
+          windowsHide: true,
+        }
+      );
+      const output = `${stdout}\n${stderr}`;
+      return { status: this.parseLeanOutput(output, filePath) };
+    } catch (error: unknown) {
+      const err = error as {
+        message?: string;
+        stdout?: string;
+        stderr?: string;
+        code?: string | number;
+      };
+      const output = `${err.stdout ?? ''}\n${err.stderr ?? ''}\n${err.message ?? ''}`;
+      const parsed = this.parseLeanOutput(output, filePath);
+      // Non-zero exit / spawn failure must never look like success.
+      const status =
+        parsed === 'proven' || parsed === 'unproven' ? 'error' : parsed;
+      return {
+        status,
+        error: err.message ?? output.slice(0, 500),
+      };
+    }
   }
 
   /**
-   * Select proof generation strategy based on attempt number
+   * Run `lake build` via execFile (no shell).
    */
+  private async runLakeBuild(
+    cwd: string,
+    timeout: number
+  ): Promise<{ ok: boolean; error?: string }> {
+    try {
+      await execFileAsync(this.config.lakePath, ['build'], {
+        cwd,
+        timeout: Math.max(timeout, 60_000),
+        windowsHide: true,
+      });
+      return { ok: true };
+    } catch (error: unknown) {
+      const err = error as {
+        message?: string;
+        stdout?: string;
+        stderr?: string;
+      };
+      const detail = `${err.stderr ?? err.stdout ?? err.message ?? 'lake build failed'}`;
+      return { ok: false, error: detail.slice(0, 800) };
+    }
+  }
+
+  /**
+   * Parse Lean toolchain output. Never maps `sorry` to proven unless allowed.
+   * Empty successful Lean runs (exit 0, no output) are handled by the caller
+   * only on the non-throwing path — do not treat empty catch output as proven.
+   */
+  private parseLeanOutput(
+    output: string,
+    _sourceHint?: string
+  ): Theorem['status'] {
+    const lower = output.toLowerCase();
+    if (/\bsorry\b/.test(lower) || /\badmit\b/.test(lower)) {
+      return this.config.allowSorry ? 'proven' : 'sorry';
+    }
+    if (
+      lower.includes('error') ||
+      lower.includes('failed') ||
+      lower.includes('enoent') ||
+      lower.includes('unknown identifier')
+    ) {
+      return 'error';
+    }
+    if (lower.includes('unsolved goals') || lower.includes('unproven')) {
+      return 'unproven';
+    }
+    // Lean exits 0 with empty/near-empty stderr on success.
+    if (!lower.trim() || lower.includes('warning')) {
+      return 'proven';
+    }
+    return 'unproven';
+  }
+
   private selectProofStrategy(attempt: number): ProofStrategy {
     switch (attempt) {
       case 1:
@@ -440,9 +690,6 @@ ${theorem.proof}
     }
   }
 
-  /**
-   * Generate proof with specific strategy
-   */
   private async generateProofWithStrategy(
     invariant: Invariant,
     strategy: ProofStrategy,
@@ -450,19 +697,16 @@ ${theorem.proof}
     previousAttempts: string[]
   ): Promise<string> {
     const tactics = this.getTacticsForStrategy(strategy);
-    const proofSteps = this.generateProofSteps(
+    const proofSteps = this.generateProofStepsExperimental(
       invariant,
       tactics,
       context,
       previousAttempts
     );
 
-    return proofSteps.join('\n');
+    return `by\n${proofSteps.map(s => `  ${s}`).join('\n')}`;
   }
 
-  /**
-   * Get tactics for proof strategy
-   */
   private getTacticsForStrategy(strategy: ProofStrategy): string[] {
     switch (strategy) {
       case ProofStrategy.SIMPLE:
@@ -487,21 +731,26 @@ ${theorem.proof}
   }
 
   /**
-   * Generate proof steps
+   * @experimental Heuristic tactic suggestions only.
+   * Output must be machine-checked (`validateSingleProof` / `lean` / `lake build`)
+   * before any success is reported. Never emits `sorry` or `admit`.
    */
-  private generateProofSteps(
+  private generateProofStepsExperimental(
     invariant: Invariant,
-    tactics: string[],
+    _tactics: string[],
     context: string,
     _previousAttempts: string[]
   ): string[] {
     const steps: string[] = [];
 
-    // Start with basic tactics
+    logger.warn(
+      'Using experimental heuristic generateProofSteps; machine check is mandatory',
+      { invariant: invariant.name }
+    );
+
     steps.push('intro h');
     steps.push('simp at h');
 
-    // Add context-specific steps
     if (context.includes('list') || context.includes('array')) {
       steps.push('cases h');
       steps.push('simp');
@@ -513,16 +762,13 @@ ${theorem.proof}
       steps.push('simp');
     }
 
-    // Add fallback tactics
-    steps.push('try { aesop }');
-    steps.push('try { linarith }');
+    steps.push('try do aesop');
+    steps.push('try do linarith');
 
+    // Never append sorry/admit — unresolved goals must fail the machine check.
     return steps;
   }
 
-  /**
-   * Validate single proof
-   */
   private async validateSingleProof(
     proof: string,
     timeout: number
@@ -531,6 +777,18 @@ ${theorem.proof}
     error?: string;
   }> {
     try {
+      const sorryDecision = evaluateSorryPolicy(proof, {
+        allowSorry: this.config.allowSorry,
+      });
+      if (!sorryDecision.ok) {
+        return {
+          status: 'sorry',
+          error:
+            'Generated proof contains sorry/admit; refusing success without LEAN_ALLOW_SORRY',
+        };
+      }
+
+      await fs.ensureDir(this.workspacePath);
       const tempFile = path.join(
         this.workspacePath,
         `temp-proof-${Date.now()}.lean`
@@ -540,31 +798,19 @@ ${DEFAULT_LEAN_TEMPLATE.imports.join('\n')}
 
 theorem temp_theorem : True :=
 ${proof}
-
-#eval "Proof validated"
 `;
 
       await fs.writeFile(tempFile, leanContent);
 
-      const { stdout, stderr } = await execa(
-        this.config.leanPath,
-        ['--json', tempFile],
-        {
-          timeout,
-          reject: false,
-        }
+      const result = await this.runLeanOnFile(
+        tempFile,
+        this.workspacePath,
+        timeout
       );
 
-      const output = stderr || stdout;
-      const status = this.parseLeanOutput(output);
+      await fs.remove(tempFile).catch(() => undefined);
 
-      // Cleanup
-      await fs.remove(tempFile);
-
-      return {
-        status,
-        error: status === 'error' ? output : undefined,
-      };
+      return result;
     } catch (error) {
       return {
         status: 'error',
@@ -573,14 +819,9 @@ ${proof}
     }
   }
 
-  /**
-   * Extract tactics from proof
-   */
   private extractTactics(proof: string): string[] {
     const tactics: string[] = [];
-    const lines = proof.split('\n');
-
-    for (const line of lines) {
+    for (const line of proof.split('\n')) {
       const trimmed = line.trim();
       if (
         trimmed.startsWith('by ') ||
@@ -590,13 +831,9 @@ ${proof}
         tactics.push(trimmed);
       }
     }
-
     return tactics;
   }
 
-  /**
-   * Utility methods
-   */
   private chunkArray<T>(array: T[], size: number): T[][] {
     const chunks: T[][] = [];
     for (let i = 0; i < array.length; i += size) {
