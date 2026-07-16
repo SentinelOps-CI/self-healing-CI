@@ -30,4 +30,5 @@ export default {
   verbose: true,
   clearMocks: true,
   restoreMocks: true,
+  forceExit: true,
 };
